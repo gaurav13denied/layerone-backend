@@ -5,7 +5,8 @@ import { FilamentService } from '../filament/filament.service.js';
 import { type Lean, addDays, dayOf, displayRef, itemLabel, weekStart as mondayOf, ymd } from '../orders/orders.core.js';
 import { ACTIVE_STATUSES, BAD_REASONS } from '../orders/orders.schemas.js';
 import { getRestockSource } from './plan.hooks.js';
-import { type CatalogItem, type JobEvent, type Seen, guessItem, linkKey, piecesFromName, transition } from './plan.jobs.js';
+import { IdleService } from './plan.idle.service.js';
+import { type CatalogItem, type JobEvent, type Seen, UNKNOWN_AFTER_MINUTES, guessItem, linkKey, piecesFromName, transition } from './plan.jobs.js';
 import { FAILURE_REASONS, JobNameLink, PlanRow, PrintJob, PrinterSeen, WeeklyReview } from './plan.schemas.js';
 import { PlanService, gramsByFilament, locationOfPrinter, matchRow, nextAllocation, rowStatus } from './plan.service.js';
 
@@ -37,6 +38,7 @@ export class PrintingService implements OnModuleInit, OnModuleDestroy {
   constructor(
     private readonly plan: PlanService,
     private readonly filament: FilamentService,
+    private readonly idle: IdleService,
     @InjectModel(PrintJob.name) readonly jobs: Model<PrintJob>,
     @InjectModel(JobNameLink.name) readonly links: Model<JobNameLink>,
     @InjectModel(PrinterSeen.name) readonly seen: Model<PrinterSeen>,
@@ -82,7 +84,7 @@ export class PrintingService implements OnModuleInit, OnModuleDestroy {
     try {
       const printers = await this.plan.printers
         .find({ active: true, ...(only ? { tenantId: new Types.ObjectId(String(only)) } : {}) })
-        .select('tenantId name location status')
+        .select('tenantId accountId name location status')
         .lean();
       const seenList = await this.seen.find({ printerId: { $in: printers.map((p) => p._id) } }).lean();
       const seenBy = new Map(seenList.map((s) => [String(s.printerId), s]));
@@ -111,10 +113,57 @@ export class PrintingService implements OnModuleInit, OnModuleDestroy {
           await this.seen.updateOne({ printerId: p._id }, { $set: { ...n, tenantId: p.tenantId } }, { upsert: true });
         }
       }
+      events += await this.closeUnwatched(printers.map((p) => p._id), now, only);
+      // after the job events, so a plate that just finished is already in the log
+      try {
+        await this.idle.record(printers, now);
+      } catch (e) {
+        // idle time is a measurement: failing to take it must not stop the job log
+        this.log.error(`Could not record idle time: ${(e as Error).message}`);
+      }
       return { printers: printers.length, events };
     } finally {
       this.ticking = false;
     }
+  }
+
+  /**
+   * A job still "printing" on a printer that is no longer watched (deleted or
+   * out of service) would stay open for ever. It is treated like a printer gone
+   * offline: back within the wait, the job carries on; otherwise it ends with
+   * an unknown result, dated from when the printer was first missed.
+   */
+  private async closeUnwatched(watched: Oid[], now: Date, only?: Oid | string) {
+    const open = await this.jobs
+      .find({ result: 'printing', printerId: { $nin: watched }, ...(only ? { tenantId: new Types.ObjectId(String(only)) } : {}) })
+      .select('tenantId printerId jobName startedAt')
+      .lean();
+    let closed = 0;
+    for (const job of open) {
+      // the list of watched printers is a moment old: one added since then is not missing
+      if (await this.plan.printers.exists({ _id: job.printerId, tenantId: job.tenantId, active: true })) continue;
+      const seen = await this.seen.findOne({ printerId: job.printerId }).lean();
+      const awaySince = seen?.awaySince ?? now;
+      if (now.getTime() - awaySince.getTime() < UNKNOWN_AFTER_MINUTES * 60_000) {
+        if (!seen?.awaySince) {
+          await this.seen.updateOne(
+            { printerId: job.printerId },
+            {
+              $set: { awaySince, jobOpen: true },
+              $setOnInsert: { tenantId: job.tenantId, state: 'printing', percent: 0, jobName: job.jobName, startedAt: job.startedAt },
+            },
+            { upsert: true },
+          );
+        }
+        continue;
+      }
+      const minutes = Math.max(0, Math.round((awaySince.getTime() - job.startedAt.getTime()) / 60_000));
+      await this.apply(job.tenantId, { _id: job.printerId }, { type: 'unknown', at: awaySince, minutes, stoppedAtPct: seen?.percent ?? 0 }, null);
+      // if the printer ever comes back it starts clean
+      await this.seen.deleteOne({ printerId: job.printerId });
+      closed++;
+    }
+    return closed;
   }
 
   private async apply(tenantId: Oid, printer: { _id: Oid; location?: string }, e: JobEvent, prev: Seen | null) {
@@ -592,6 +641,10 @@ export class PrintingService implements OnModuleInit, OnModuleDestroy {
       this.jobs.find({ tenantId, startedAt: { $gte: lastWeek, $lt: week }, result: { $ne: 'printing' } }).select('printerId result minutes').lean(),
       this.plan.printers.find({ tenantId }).sort({ name: 1 }).select('name').lean(),
     ]);
+    const idle = await this.idle.summary(tenantId, ymd(lastWeek), ymd(addDays(lastWeek, 6)), now);
+    /** Idle fields are sent only when something was actually observed last week. */
+    const watched = idle.total.idleHours !== null;
+    const idleOf = new Map(idle.printers.filter((p) => p.idleHours !== null).map((p) => [p.printerId, p]));
     const by = marker?.doneBy ? await this.core.users.findOne({ tenantId, _id: marker.doneBy }).select('name').lean() : null;
     return {
       week: ymd(week),
@@ -600,9 +653,10 @@ export class PrintingService implements OnModuleInit, OnModuleDestroy {
       doneBy: by?.name ?? '',
       unconfirmed: [...board.ready, ...board.unconfirmed],
       badReasons: board.badReasons,
-      /** "Close last week": finished and failed jobs and busy hours per printer. */
+      /** "Close last week": finished and failed jobs, busy hours and observed idle time per printer. */
       lastWeek: {
         week: ymd(lastWeek),
+        ...(watched ? { idle: idle.total } : {}),
         printers: printers
           .map((p) => {
             const mine = lastJobs.filter((j) => String(j.printerId) === String(p._id));
@@ -613,9 +667,11 @@ export class PrintingService implements OnModuleInit, OnModuleDestroy {
               failed: mine.filter((j) => j.result === 'failed').length,
               unknown: mine.filter((j) => j.result === 'unknown').length,
               busyHours: Math.round(mine.reduce((s, j) => s + j.minutes, 0) / 6) / 10,
+              /** null when this printer was never observed that week. */
+              ...(watched ? { idle: idleOf.get(String(p._id)) ?? null } : {}),
             };
           })
-          .filter((p) => p.done + p.failed + p.unknown > 0),
+          .filter((p) => p.done + p.failed + p.unknown > 0 || !!p.idle),
       },
     };
   }

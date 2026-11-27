@@ -42,7 +42,7 @@ const DRAFT_TYPES = ['whatsapp_draft', 'item_not_recognised'];
  * area, and the calendar tile shows plates waiting to be harvested.
  */
 const TILE_MATCH: Record<string, (n: { area: string; type: string }) => boolean> = {
-  whatsapp: (n) => DRAFT_TYPES.includes(n.type),
+  whatsapp: (n) => DRAFT_TYPES.includes(n.type) || n.area === 'whatsapp',
   orders: (n) => n.area === 'orders' && !DRAFT_TYPES.includes(n.type),
   online_orders: (n) => n.area === 'shop',
   plan: (n) => n.area === 'plan',
@@ -114,7 +114,7 @@ export class DashboardController {
         // each role sees only the areas it works in; the owner sees everything
         ...(me.role === Role.TenantAdmin
           ? {}
-          : { $and: [{ $or: [{ audienceRoles: { $size: 0 } }, { audienceRoles: me.role }] }] }),
+          : { $and: [{ $or: [{ audienceRoles: { $size: 0 } }, { audienceRoles: me.role }, { audienceUserIds: me.id }] }] }),
       })
       .sort({ createdAt: -1 })
       .limit(500)

@@ -1,19 +1,11 @@
-import {
-  Body,
-  ConflictException,
-  Controller,
-  Get,
-  Injectable,
-  Post,
-  UnauthorizedException,
-} from '@nestjs/common';
+import { ConflictException, Injectable, UnauthorizedException } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { InjectModel } from '@nestjs/mongoose';
 import bcrypt from 'bcryptjs';
 import { IsEmail, IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
 import { Model } from 'mongoose';
-import { type AuthUser, CurrentUser, Public } from '../common/auth.guard.js';
 import { MODULE_KEYS, Role } from '../common/constants.js';
+import { MailService } from '../mail/mail.service.js';
 import { Tenant, User } from '../schemas/index.js';
 
 export class LoginDto {
@@ -31,10 +23,16 @@ export class RegisterDto {
 
 const TRIAL_DAYS = 14;
 
+/** Stored for invited people: not a password hash, so nothing can match it. */
+export const NO_PASSWORD = '!no-password';
+/** Compared against when there is no real hash, so a missing account takes as long as a wrong password. */
+const DECOY_HASH = bcrypt.hashSync('decoy-password-nobody-has', 10);
+
 @Injectable()
 export class AuthService {
   constructor(
     private readonly jwt: JwtService,
+    private readonly mail: MailService,
     @InjectModel(User.name) private readonly users: Model<User>,
     @InjectModel(Tenant.name) private readonly tenants: Model<Tenant>,
   ) {}
@@ -89,8 +87,9 @@ export class AuthService {
     const user = await this.users
       .findOne({ email: dto.email.toLowerCase().trim() })
       .select('+passwordHash');
-    const ok = user && (await bcrypt.compare(dto.password, user.passwordHash));
-    if (!user || !ok) throw new UnauthorizedException('Wrong email or password');
+    const real = !!user && user.passwordHash.startsWith('$2');
+    const match = await bcrypt.compare(dto.password, real ? user.passwordHash : DECOY_HASH);
+    if (!user || !real || !match) throw new UnauthorizedException('Wrong email or password');
     if (!user.active) throw new UnauthorizedException('This account has been deactivated');
     if (user.role !== Role.SuperAdmin) {
       const tenant = await this.tenants.findById(user.tenantId).lean();
@@ -100,11 +99,17 @@ export class AuthService {
     }
     user.lastLoginAt = new Date();
     await user.save();
-    return { accessToken: await this.sign(String(user._id)), ...(await this.session(String(user._id))) };
+    return this.signedIn(user);
   }
 
-  sign(userId: string) {
-    return this.jwt.signAsync({ sub: userId });
+  /** A fresh session token for this person plus what the frontend shell needs. */
+  async signedIn(user: { _id: unknown; tokenVersion?: number }) {
+    const id = String(user._id);
+    return { accessToken: await this.sign(id, user.tokenVersion), ...(await this.session(id)) };
+  }
+
+  sign(userId: string, tokenVersion = 0) {
+    return this.jwt.signAsync({ sub: userId, tv: tokenVersion });
   }
 
   /** The signed-in user and their farm, for the frontend shell. */
@@ -118,7 +123,10 @@ export class AuthService {
         name: user.name,
         email: user.email,
         role: user.role,
+        emailVerified: !!user.emailVerifiedAt,
       },
+      /** Whether this server can send email at all (the same for everyone). */
+      emailAvailable: this.mail.isConfigured(),
       tenant: tenant && {
         id: String(tenant._id),
         name: tenant.name,
@@ -127,30 +135,5 @@ export class AuthService {
         subscription: tenant.subscription,
       },
     };
-  }
-}
-
-@Controller('auth')
-export class AuthController {
-  constructor(private readonly auth: AuthService) {}
-
-  @Public()
-  @Post('login')
-  login(@Body() dto: LoginDto) {
-    return this.auth.login(dto);
-  }
-
-  /** Self-service sign-up from the website: a new farm on a free trial. */
-  @Public()
-  @Post('register')
-  async register(@Body() dto: RegisterDto) {
-    const { user } = await this.auth.createTenantWithAdmin(dto);
-    const id = String(user._id);
-    return { accessToken: await this.auth.sign(id), ...(await this.auth.session(id)) };
-  }
-
-  @Get('me')
-  me(@CurrentUser() user: AuthUser) {
-    return this.auth.session(user.id);
   }
 }

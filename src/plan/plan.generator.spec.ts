@@ -234,6 +234,32 @@ describe('rule 7: locked rows and the Doesn\'t fit list', () => {
     expect(res.usedHours.P2).toBeGreaterThanOrEqual(8);
   });
 
+  it('a lock on a printer that is gone covers nothing: the work moves to another printer and says why', () => {
+    const res = plan({
+      printers: [printer('P1')],
+      demand: [order('1', 'ring', 36, '2026-11-20')],
+      locked: [lockedRow({ printedPieces: 4, allocations: [{ kind: 'order', orderLineId: '1', orderId: 'o-1', restockId: '', qty: 24, printed: 4, dueDate: d('2026-11-20'), late: false }] })],
+      unavailable: { P2: 'P2, which has been deleted' },
+    });
+    // demand already says what is left to print (36), and all of it is planned on a printer that exists
+    expect(res.rows.map((r) => [r.printerId, r.pieces, r.locked])).toEqual([['P1', 36, false]]);
+    expect(res.notFit).toEqual([]);
+    expect(res.rows[0].why.join(' ')).toContain('20 pieces were locked on P2, which has been deleted, so that work is planned again here.');
+    expect(res.usedHours).not.toHaveProperty('P2');
+  });
+
+  it('work stranded by a lock that cannot be placed goes on the list with the reason', () => {
+    const gone = { locked: [lockedRow()], unavailable: { P2: 'P2, which is out of service' }, demand: [order('1', 'ring', 24, '2026-11-06')] };
+    const none = plan({ ...gone, printers: [] });
+    expect(none.rows).toEqual([]);
+    expect(none.notFit).toMatchObject([{ qty: 24, code: 'no_printer', reason: 'No active printers (24 pieces were locked on P2, which is out of service)' }]);
+    const full = plan({ ...gone, printers: [printer('P1', { hoursPerWeek: 4 })] });
+    expect(full.rows[0].pieces).toBe(12);
+    expect(full.notFit[0]).toMatchObject({ qty: 12, code: 'no_hours' });
+    expect(full.notFit[0].reason).toContain('locked on P2, which is out of service');
+    expect(full.atRisk[0].reason).toContain('locked on P2');
+  });
+
   it('a locked row takes its hours first, pushing other work off its printer', () => {
     const res = plan({
       printers: [printer('P2', { hoursPerWeek: 8 })],

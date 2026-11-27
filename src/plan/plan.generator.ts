@@ -8,7 +8,8 @@
  *  4. Same colour on the same printer where possible
  *  5. Fill the printer with the most free hours, in any location
  *  6. When time is short, the location with fewer delivery days wins
- *  7. Locked jobs never move; what still doesn't fit goes on a list with a suggested fix
+ *  7. Locked jobs never move; what still doesn't fit goes on a list with a suggested fix.
+ *     A lock on a printer that is gone (deleted or out of service) holds nothing: the work is planned again.
  */
 
 export const DAY_MS = 86_400_000;
@@ -147,6 +148,8 @@ export interface GenInput {
   demand: GenDemand[];
   /** Rows a person locked: they keep their printer, plates and allocations. */
   locked?: GenRow[];
+  /** Printers that locked rows name but that cannot print any more: id -> why, e.g. "P2, which has been deleted". */
+  unavailable?: Record<string, string>;
   /** Weeks each item has already been carried: itemKey -> count. */
   carried?: Record<string, number>;
 }
@@ -236,17 +239,29 @@ export function generatePlan(input: GenInput): GenResult {
   /* Rule 7: locked rows keep their place and take their hours and demand first. */
   const rows: GenRow[] = [];
   const lockedQty = new Map<string, number>();
+  /** Work that was locked on a printer that cannot print: demand id -> what happened. */
+  const stranded = new Map<string, { qty: number; where: Set<string> }>();
+  const demandId = (a: GenAllocation) => (a.kind === 'order' ? String(a.orderLineId) : a.restockId);
   for (const row of input.locked ?? []) {
-    const left = row.pieces > 0 ? Math.max(0, 1 - row.printedPieces / row.pieces) : 1;
     const slot = slotById.get(row.printerId);
-    if (slot) {
-      slot.used += row.estHours * left;
-      const ck = colourKey(row.filamentLine);
-      if (ck) slot.colours.add(ck);
+    if (!slot) {
+      // the row is not kept and covers nothing, so its unprinted pieces stay in the queue below
+      for (const a of row.allocations) {
+        const qty = Math.max(0, a.qty - a.printed);
+        if (!qty) continue;
+        const s = stranded.get(demandId(a)) ?? { qty: 0, where: new Set<string>() };
+        s.qty += qty;
+        s.where.add(input.unavailable?.[row.printerId] ?? 'a printer that is no longer in service');
+        stranded.set(demandId(a), s);
+      }
+      continue;
     }
+    const left = row.pieces > 0 ? Math.max(0, 1 - row.printedPieces / row.pieces) : 1;
+    slot.used += row.estHours * left;
+    const ck = colourKey(row.filamentLine);
+    if (ck) slot.colours.add(ck);
     for (const a of row.allocations) {
-      const id = a.kind === 'order' ? String(a.orderLineId) : a.restockId;
-      lockedQty.set(id, (lockedQty.get(id) ?? 0) + Math.max(0, a.qty - a.printed));
+      lockedQty.set(demandId(a), (lockedQty.get(demandId(a)) ?? 0) + Math.max(0, a.qty - a.printed));
     }
     rows.push({ ...row, locked: true });
   }
@@ -267,7 +282,13 @@ export function generatePlan(input: GenInput): GenResult {
       reason,
     });
   };
-  const miss = (d: GenDemand, qty: number, code: NotFit['code'], reason: string, fix: string) => {
+  const strandedNote = (id: string) => {
+    const s = stranded.get(id);
+    return s ? `${s.qty} ${s.qty === 1 ? 'piece was' : 'pieces were'} locked on ${[...s.where].join(' and ')}` : '';
+  };
+  const miss = (d: GenDemand, qty: number, code: NotFit['code'], why: string, fix: string) => {
+    const note = strandedNote(d.id);
+    const reason = note ? `${why} (${note})` : why;
     notFit.push({
       kind: d.kind,
       demandId: d.id,
@@ -486,6 +507,8 @@ export function generatePlan(input: GenInput): GenResult {
         parts.push('It starts after its latest start, so the order is at risk.');
         addRisk(d, reason);
       }
+      const note = strandedNote(d.id);
+      if (note) parts.push(`${note}, so that work is planned again here.`);
       row.why.push(parts.join(' '));
     }
   }

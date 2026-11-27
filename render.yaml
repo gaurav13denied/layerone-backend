@@ -26,6 +26,38 @@ services:
         sync: false
       - key: FRONTEND_URL
         sync: false
+      # Optional. Same value as on Vercel; set it there first (see .env.example).
+      - key: PROXY_SHARED_SECRET
+        sync: false
+      # Optional email, all five or none. The free plan blocks ports 25, 465 and
+      # 587, so SMTP_PORT must be another one your provider accepts, such as 2525.
+      - key: SMTP_HOST
+        sync: false
+      - key: SMTP_PORT
+        sync: false
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASS
+        sync: false
+      - key: MAIL_FROM
+        sync: false
+      # Optional: the website address to put in links, if it is not the first one in FRONTEND_URL
+      - key: APP_URL
+        sync: false
+      # Optional WhatsApp Cloud API settings; leave empty until a Meta app exists (see .env.example)
+      - key: WHATSAPP_VERIFY_TOKEN
+        sync: false
+      - key: WHATSAPP_APP_SECRET
+        sync: false
+      - key: META_APP_ID
+        sync: false
+      - key: META_APP_SECRET
+        sync: false
+      - key: META_ES_CONFIG_ID
+        sync: false
+      # leave empty to use the version built into the app
+      - key: WHATSAPP_GRAPH_VERSION
+        sync: false
       # Render creates these two random secrets itself
       - key: JWT_SECRET
         generateValue: true

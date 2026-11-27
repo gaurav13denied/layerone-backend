@@ -1,6 +1,8 @@
 import { Module } from '@nestjs/common';
 import { MongooseModule } from '@nestjs/mongoose';
 import { PrintersModule } from '../printers/printers.js';
+import { Tenant, TenantSchema } from '../schemas/index.js';
+import { WhatsappConnection, WhatsappConnectionSchema } from '../whatsapp/whatsapp.platform.schemas.js';
 import { SettingsController, SettingsService } from './settings.js';
 import {
   BusinessSettings,
@@ -15,6 +17,9 @@ import {
     MongooseModule.forFeature([
       { name: Location.name, schema: LocationSchema },
       { name: BusinessSettings.name, schema: BusinessSettingsSchema },
+      // read only, for the connections list (WhatsappModule imports this module, so it cannot be imported here)
+      { name: WhatsappConnection.name, schema: WhatsappConnectionSchema },
+      { name: Tenant.name, schema: TenantSchema },
     ]),
     PrintersModule,
   ],

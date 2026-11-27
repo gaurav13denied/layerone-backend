@@ -31,6 +31,8 @@ import { Model, Types, isValidObjectId } from 'mongoose';
 import { type AuthUser, CurrentUser, Roles } from '../common/auth.guard.js';
 import { Role, TENANT_ROLES } from '../common/constants.js';
 import { Connector, PrinterAccount } from '../printers/printers.schemas.js';
+import { Tenant } from '../schemas/index.js';
+import { WhatsappConnection } from '../whatsapp/whatsapp.platform.schemas.js';
 import { BusinessSettings, Location } from './settings.schemas.js';
 
 /** States and union territories, as printed on GST bills. */
@@ -318,7 +320,45 @@ export class SettingsController {
     @InjectModel(Location.name) private readonly locations: Model<Location>,
     @InjectModel(PrinterAccount.name) private readonly accounts: Model<PrinterAccount>,
     @InjectModel(Connector.name) private readonly connectors: Model<Connector>,
+    @InjectModel(WhatsappConnection.name) private readonly whatsappNumbers: Model<WhatsappConnection>,
+    @InjectModel(Tenant.name) private readonly tenants: Model<Tenant>,
   ) {}
+
+  /** WhatsApp as the farm's own connection record says. The shared LayerOne number is not the farm's connection. */
+  private async whatsappConnection(tenantId: Types.ObjectId) {
+    const [on, c] = await Promise.all([
+      this.tenants.exists({ _id: tenantId, modules: 'whatsapp' }),
+      this.whatsappNumbers.findOne({ tenantId, kind: 'tenant' }).lean(),
+    ]);
+    const row = {
+      key: 'whatsapp',
+      name: 'WhatsApp Business',
+      usedFor: 'Order intake and client messages',
+      count: 0,
+      lastSeenAt: null as Date | null,
+      href: (on ? '/app/whatsapp?tab=connection' : null) as string | null,
+    };
+    if (!on) return { ...row, status: 'not_connected', note: 'WhatsApp drafts is switched off for your farm.' };
+    if (!c || c.status === 'disconnected') {
+      return { ...row, status: 'not_connected', note: 'No WhatsApp number of your own is connected. Connect one under WhatsApp, or keep pasting messages and sending replies by hand.' };
+    }
+    const number = c.displayPhone || 'Your number';
+    const problem =
+      c.status === 'error'
+        ? c.lastError || 'The connection has an error'
+        : !c.hasToken
+          ? 'No access token is stored, so nothing can be sent. Connect again.'
+          : c.needsRegistration
+            ? 'Register the number with its two-step PIN to finish connecting.'
+            : c.lastError || c.warning;
+    return {
+      ...row,
+      status: problem ? 'attention' : 'connected',
+      note: problem ? `${number}: ${problem}` : `${number} is connected`,
+      count: 1,
+      lastSeenAt: c.lastInboundAt,
+    };
+  }
 
   /** Read by every screen that needs the farm's defaults, so any tenant role may call it. */
   @Get()
@@ -446,8 +486,8 @@ export class SettingsController {
   /* ---------- connections ---------- */
 
   /**
-   * Honest status of every outside service in the spec. Only the two printer
-   * links read real records. The rest have no integration yet: each is an
+   * Honest status of every outside service in the spec. The two printer links
+   * and WhatsApp read real records. The rest have no integration yet: each is an
    * unimplemented adapter boundary and always reports `not_available`.
    * When an adapter is built, compute its status from its own stored
    * account records here; never hard-code "connected".
@@ -456,7 +496,8 @@ export class SettingsController {
   @Get('connections')
   async connections(@CurrentUser() me: AuthUser) {
     const tenantId = me.tenantId;
-    const [bambuLinked, bambuError, connectorCount, latest] = await Promise.all([
+    const [whatsapp, bambuLinked, bambuError, connectorCount, latest] = await Promise.all([
+      this.whatsappConnection(tenantId!),
       this.accounts.countDocuments({ tenantId, connection: 'bambu_cloud', linked: true }),
       this.accounts.countDocuments({ tenantId, connection: 'bambu_cloud', linked: true, status: 'error' }),
       this.connectors.countDocuments({ tenantId }),
@@ -501,15 +542,15 @@ export class SettingsController {
     return [
       bambu,
       connector,
-      notBuilt('whatsapp', 'WhatsApp Business', 'Order intake and client messages', 'Needs a Meta WhatsApp Cloud API account and approved templates; not built yet'),
+      whatsapp,
       notBuilt('shiprocket', 'Shiprocket', 'Delivery tracking', 'Needs a Shiprocket account and API access; not built yet'),
       notBuilt('amazon', 'Amazon', 'Online orders', 'Needs Selling Partner API developer registration and approval; not built yet'),
       notBuilt('flipkart', 'Flipkart', 'Online orders', 'Needs Flipkart Seller API access; not built yet'),
       notBuilt('website', 'Shopify / WooCommerce', 'Website orders', 'Needs your store address and an API key or webhook; not built yet'),
-      notBuilt('google_calendar', 'Google Calendar', 'Plate finishes as calendar events', 'Needs Google sign-in (OAuth) for a calendar; not built yet'),
+      notBuilt('google_calendar', 'Google Calendar', 'Plate finishes as calendar events', 'Direct sync needs Google sign-in (OAuth) and is not built yet. You can already subscribe to the calendar link under Printer calendar.'),
       notBuilt('razorpay', 'Razorpay', 'Paying for your LayerOne subscription', 'Needs a Razorpay subscriptions account on the LayerOne side; not built yet'),
       notBuilt('claude', 'Claude API', 'Reading orders and supplier bills', 'Needs an Anthropic API key on the LayerOne side; not built yet'),
-      notBuilt('tally', 'Tally / Excel', 'Accounting export', 'A file export, planned for later; not built yet'),
+      notBuilt('tally', 'Tally / Excel', 'Accounting export', 'Reports and the price list already download as CSV files that open in Excel. A Tally export is not built yet.'),
     ];
   }
 }

@@ -80,6 +80,14 @@ const HARVEST_EDIT = [Role.TenantAdmin, Role.Manager, Role.Operator];
 const YMD = /^\d{4}-\d{2}-\d{2}$/;
 const MAX_ROWS = 500;
 
+/** What to do instead, when an order is no longer open to edits. */
+const WHY_LOCKED: Partial<Record<OrderStatus, string>> = {
+  cancelled: 'Reopen it first.',
+  short_closed: 'Reopen it first.',
+  closed: 'Everything on it has been delivered; add a new order for more pieces.',
+  draft: 'Review it under WhatsApp drafts.',
+};
+
 class LineDto {
   /** Set when editing an existing line. */
   @IsOptional() @IsMongoId() id?: string;
@@ -310,6 +318,7 @@ export class OrdersController {
         note: o.note,
         cancelReason: o.cancelReason,
         shortCloseReason: o.shortCloseReason,
+        hasPoFile: !!o.poFile,
         lineCount: lines.length,
         items: [...new Set(lines.map((l) => itemLabel(names.item.get(String(l.itemId)) ?? 'Item', l.variant)))],
         ordered: m.ordered,
@@ -350,6 +359,9 @@ export class OrdersController {
       ...row,
       /** Whether printed pieces can still be recorded against this order. */
       canRecord: ACTIVE_STATUSES.includes(order.status),
+      poFile: order.poFile
+        ? { name: order.poFile.name, mimeType: order.poFile.mimeType, size: order.poFile.size, uploadedAt: order.poFile.uploadedAt }
+        : null,
       lines: lines.map((l) => {
         const n = numbers.get(String(l._id))!;
         return {
@@ -367,6 +379,12 @@ export class OrdersController {
           billed: n.billed,
           paid: n.paid,
           left: Math.max(0, n.ordered - n.printed),
+          /** Harvest records (good or bad) against this line. */
+          harvestRecords: n.harvests,
+          /** Fewest pieces an edit may leave on the line (it never has to go up). */
+          minPieces: Math.min(n.ordered, Math.max(n.printed, n.sent)),
+          /** True once pieces are recorded or in a parcel: no removing, no change of item or variant. */
+          locked: n.harvests > 0 || n.sent > 0,
           /** Printed pieces not yet in a parcel, per location. */
           stock: [...stock]
             .filter(([k, qty]) => k.startsWith(`${l._id}|`) && qty > 0)
@@ -607,7 +625,7 @@ export class OrdersController {
     const tenantId = me.tenantId!;
     const order = await this.core.find(this.core.orders, tenantId, id, 'Order');
     if (!ACTIVE_STATUSES.includes(order.status)) {
-      throw new BadRequestException(`A ${order.status.replace('_', '-')} order cannot be edited`);
+      throw new BadRequestException(`A ${order.status.replace('_', '-')} order cannot be edited. ${WHY_LOCKED[order.status] ?? ''}`.trim());
     }
     if (dto.orderDate) order.orderDate = dateOf(dto.orderDate, 'Order date');
     if (dto.dueDate) order.dueDate = dateOf(dto.dueDate, 'Due date');
@@ -624,8 +642,11 @@ export class OrdersController {
       const numbers = await this.core.lineNumbers(tenantId, existing);
       const byId = new Map(existing.map((l) => [String(l._id), l]));
       const kept = new Set<string>();
-      const changes: { id: Oid; qty: number; packOf: number; note: string }[] = [];
+      const changes: { id: Oid; set: { itemId?: Oid; variant?: string; qty: number; packOf: number; note: string } }[] = [];
       const added: LineDto[] = [];
+      const names = await this.core.names(tenantId);
+      const labelOf = (l: { itemId: Oid; variant: string }) => itemLabel(names.item.get(String(l.itemId)) ?? 'Item', l.variant);
+      // Everything is checked before anything is written, so a refused edit changes nothing.
       for (const l of dto.lines) {
         if (!l.id) {
           added.push(l);
@@ -637,24 +658,49 @@ export class OrdersController {
         kept.add(l.id);
         const packOf = l.packOf ?? old.packOf;
         const n = numbers.get(l.id)!;
-        if (l.qty * packOf < n.sent) {
-          throw new BadRequestException(`${n.sent} pieces of this line are already in parcels; the quantity cannot go below that`);
+        const set: (typeof changes)[number]['set'] = { qty: l.qty, packOf, note: l.note?.trim() ?? old.note };
+
+        // A different item or variant. Left alone, a line is not re-checked against the catalog,
+        // so an old variant that was later removed from the item does not block other edits.
+        const sameItem = l.itemId === String(old.itemId);
+        if (!sameItem || (l.variant !== undefined && l.variant.trim().toLowerCase() !== old.variant.toLowerCase())) {
+          if (n.harvests > 0 || n.sent > 0) {
+            throw new BadRequestException(
+              `${labelOf(old)} already has ${n.sent > 0 ? 'pieces in parcels' : 'harvest records'}, so its item and variant cannot change. Keep this line and add a new one instead.`,
+            );
+          }
+          const { item, variant } = await this.resolveItem(tenantId, order.clientId, l.itemId, l.variant);
+          set.itemId = item._id;
+          set.variant = variant;
         }
-        changes.push({ id: old._id, qty: l.qty, packOf, note: l.note?.trim() ?? old.note });
+
+        // Only a reduction is limited: a line that was over-printed can still have its note edited.
+        const pieces = l.qty * packOf;
+        if (pieces < n.ordered) {
+          if (pieces < n.sent) {
+            throw new BadRequestException(
+              `${labelOf(old)}: ${n.sent} pieces are already in parcels, so the quantity cannot go below ${n.sent} pieces (you entered ${pieces}).`,
+            );
+          }
+          if (pieces < n.printed) {
+            throw new BadRequestException(
+              `${labelOf(old)}: ${n.printed} good pieces are already confirmed from harvests, so the quantity cannot go below ${n.printed} pieces (you entered ${pieces}). If a harvest was recorded by mistake, undo it first; if the client now takes fewer, short-close the order.`,
+            );
+          }
+        }
+        changes.push({ id: old._id, set });
       }
       const removed = existing.filter((l) => !kept.has(String(l._id)));
       for (const l of removed) {
         const n: LineNumbers = numbers.get(String(l._id))!;
         if (n.harvests > 0 || n.sent > 0) {
-          throw new BadRequestException('A line with printed or sent pieces cannot be removed. Short-close the order instead.');
+          throw new BadRequestException(
+            `${labelOf(l)} cannot be removed: it has ${n.sent > 0 ? `${n.sent} pieces in parcels` : 'harvest records'}. Short-close the order instead.`,
+          );
         }
       }
       const fresh = await this.resolveLines(tenantId, order.clientId, added);
-      await Promise.all(
-        changes.map((c) =>
-          this.core.lines.updateOne({ _id: c.id, tenantId }, { $set: { qty: c.qty, packOf: c.packOf, note: c.note } }),
-        ),
-      );
+      await Promise.all(changes.map((c) => this.core.lines.updateOne({ _id: c.id, tenantId }, { $set: c.set })));
       if (removed.length) await this.core.lines.deleteMany({ tenantId, _id: { $in: removed.map((l) => l._id) } });
       if (fresh.length) {
         await this.core.lines.insertMany(
@@ -674,7 +720,12 @@ export class OrdersController {
     order.updatedBy = oid(me.id);
     await order.save();
     await this.core.recalc(tenantId, [order._id]);
-    return this.detail(tenantId, (await this.core.orders.findOne({ _id: order._id, tenantId }).lean())!);
+    const saved = (await this.core.orders.findOne({ _id: order._id, tenantId }).lean())!;
+    return {
+      ...(await this.detail(tenantId, saved)),
+      /** The items changed on an order that is on a published weekly plan: the week needs re-planning. */
+      onPlan: !!dto.lines && ACTIVE_STATUSES.includes(saved.status) && (await this.core.isPlanned(tenantId, saved._id)),
+    };
   }
 
   /** Cancelled orders keep their history; they are never deleted. */

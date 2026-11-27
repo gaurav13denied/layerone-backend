@@ -10,6 +10,9 @@ const Id = MSchema.Types.ObjectId;
 export const MESSAGE_STATUSES = ['received', 'prepared', 'marked_sent', 'queued', 'sent', 'delivered', 'read', 'failed'] as const;
 export type MessageStatus = (typeof MESSAGE_STATUSES)[number];
 
+export const INBOX_STATES = ['', 'open', 'working', 'resolved', 'dismissed'] as const;
+export type InboxState = (typeof INBOX_STATES)[number];
+
 /* ---------- Message: every WhatsApp message in or out ---------- */
 @Schema({ timestamps: true, collection: 'messages' })
 export class WhatsappMessage {
@@ -41,10 +44,37 @@ export class WhatsappMessage {
   @Prop({ type: Date, required: true }) receivedAt: Date;
   /** Hash of client + tidied text: the same list pasted twice is caught with it. */
   @Prop({ type: String, default: '', index: true }) dedupeKey: string;
+  /** The business number it went through (a farm's own number or the shared one). */
+  @Prop({ type: String, default: '' }) phoneNumberId: string;
+  /** Webhook: it reached the shared LayerOne number from a verified team member. */
+  @Prop({ type: Boolean, default: false }) viaPlatform: boolean;
+  /** Shared number: the team member who sent it. */
+  @Prop({ type: Id, ref: 'User', default: null }) senderUserId: Types.ObjectId | null;
+  /** Webhook: the sender's business-scoped user id, when WhatsApp gives one. */
+  @Prop({ type: String, default: '' }) fromUserId: string;
+  /* ----- Unmatched inbox: a tagged webhook message that did not become a draft. ----- */
+  /** '' not an inbox entry. open: waiting for a person. working: being turned into a draft. */
+  @Prop({ type: String, enum: INBOX_STATES, default: '' }) inboxState: InboxState;
+  @Prop({ type: String, default: '' }) inboxReason: string;
+  @Prop({ type: String, default: '' }) inboxDetail: string;
+  @Prop({ type: Id, ref: 'User', default: null }) inboxBy: Types.ObjectId | null;
+  @Prop({ type: Date, default: null }) inboxAt: Date | null;
+  /* ----- Sending through the Cloud API. ----- */
+  /** Values for the template's {{1}}, {{2}} … in order, kept so it can be sent outside the 24-hour window. */
+  @Prop({ type: [String], default: [] }) templateParams: string[];
+  /** How the API send went out: text or template. Empty for hand-sent messages. */
+  @Prop({ type: String, default: '' }) apiKind: string;
+  @Prop({ type: String, default: '' }) errorCode: string;
+  @Prop({ type: String, default: '' }) errorText: string;
+  @Prop({ type: Date, default: null }) deliveredAt: Date | null;
+  @Prop({ type: Date, default: null }) readAt: Date | null;
   createdAt: Date;
 }
 export type WhatsappMessageDocument = HydratedDocument<WhatsappMessage>;
 export const WhatsappMessageSchema = SchemaFactory.createForClass(WhatsappMessage);
+WhatsappMessageSchema.index({ tenantId: 1, inboxState: 1 });
+// Status webhooks find a sent message by WhatsApp's id.
+WhatsappMessageSchema.index({ waMessageId: 1 });
 // Idempotency: one row per WhatsApp message id inside a farm.
 WhatsappMessageSchema.index(
   { tenantId: 1, waMessageId: 1 },
@@ -137,6 +167,8 @@ export class OrderDraft {
   @Prop({ type: String, default: '' }) rejectNote: string;
   @Prop({ type: Id, ref: 'User', default: null }) rejectedBy: Types.ObjectId | null;
   @Prop({ type: Date, default: null }) rejectedAt: Date | null;
+  /** Approved by the farm's auto-approve setting, with no person looking at it. */
+  @Prop({ type: Boolean, default: false }) autoApproved: boolean;
   /** Who pasted the message; empty for webhook drafts. */
   @Prop({ type: Id, ref: 'User', default: null }) createdBy: Types.ObjectId | null;
   createdAt: Date;
@@ -145,17 +177,5 @@ export class OrderDraft {
 export type OrderDraftDocument = HydratedDocument<OrderDraft>;
 export const OrderDraftSchema = SchemaFactory.createForClass(OrderDraft);
 
-/* ---------- WhatsApp connection: a farm's own number on the Cloud API.
- * No screen creates these yet: Embedded Signup needs Meta's approval
- * (PROJECT_OVERVIEW.md section 5). The webhook routes by phoneNumberId. ---------- */
-@Schema({ timestamps: true, collection: 'whatsappconnections' })
-export class WhatsappConnection {
-  @Prop({ type: Id, ref: 'Tenant', required: true, index: true }) tenantId: Types.ObjectId;
-  @Prop({ type: String, required: true, unique: true }) phoneNumberId: string;
-  @Prop({ type: String, default: '' }) wabaId: string;
-  @Prop({ type: String, default: '' }) displayPhone: string;
-  @Prop({ type: String, enum: ['connected', 'disconnected'], default: 'connected' }) status: string;
-  createdAt: Date;
-}
-export type WhatsappConnectionDocument = HydratedDocument<WhatsappConnection>;
-export const WhatsappConnectionSchema = SchemaFactory.createForClass(WhatsappConnection);
+/* Connections, member links and the other Cloud API records. */
+export * from './whatsapp.platform.schemas.js';

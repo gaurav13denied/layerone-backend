@@ -38,6 +38,8 @@ import {
   mergeLines,
   normalise,
 } from './whatsapp.matcher.js';
+import { WhatsappConnections } from './whatsapp.connections.js';
+import { optInContact } from './whatsapp.contacts.js';
 import { DEFAULT_TAG, type ParsedLine, parseListBody, parseMessage } from './whatsapp.parser.js';
 import {
   type DraftLine,
@@ -50,6 +52,8 @@ import {
   WhatsappMessage,
   type WhatsappMessageDocument,
 } from './whatsapp.schemas.js';
+import { WhatsappSender } from './whatsapp.sender.js';
+import { templateValue } from './whatsapp.templates.js';
 
 /** The same list for the same client inside this window is "already a draft". */
 export const SAME_MESSAGE_HOURS = 48;
@@ -82,6 +86,8 @@ export interface IntakeInput {
   /** WhatsApp id of the message this one replied to (route A). */
   quotedId?: string;
   receivedAt: Date;
+  /** Webhook: without a known client no draft is made; the message waits in the Unmatched inbox. */
+  requireClient?: boolean;
 }
 
 interface LineInput {
@@ -106,7 +112,7 @@ export interface DraftEdit {
 
 type NewLine = Omit<DraftLine, '_id'>;
 /** Everything read from one message, before anything is saved. */
-interface Reading {
+export interface Reading {
   command: 'order' | 'add';
   route: 'reply' | 'own_list' | 'forward';
   client: Lean<Client> | null;
@@ -125,7 +131,7 @@ interface Reading {
   quotedBody: string;
   dedupeKey: string;
 }
-type ReadResult =
+export type ReadResult =
   | { outcome: 'no_tag' | 'nothing_to_read' | 'no_client' | 'no_open_order'; message: string }
   | { outcome: 'status'; message: string; share: unknown }
   | { outcome: 'read'; reading: Reading };
@@ -136,7 +142,7 @@ const cleanList = (list: string[]) => [...new Set(list.map((s) => s.trim()).filt
 /**
  * The WhatsApp order-intake pipeline. A pasted message and a webhook message
  * both end up in `intake()`: read the tag, read the list, match items, check
- * duplicates, save a draft. Nothing here sends a WhatsApp message.
+ * duplicates, save a draft. Nothing here sends a WhatsApp message by itself.
  */
 @Injectable()
 export class WhatsappService {
@@ -155,6 +161,8 @@ export class WhatsappService {
     @InjectModel(WhatsappMessage.name) readonly messages: Model<WhatsappMessage>,
     @InjectModel(OrderDraft.name) readonly drafts: Model<OrderDraft>,
     @InjectModel(WhatsappConnection.name) readonly connections: Model<WhatsappConnection>,
+    private readonly numbers: WhatsappConnections,
+    private readonly sender: WhatsappSender,
   ) {
     this.ordersApi = new OrdersController(core);
   }
@@ -448,6 +456,15 @@ export class WhatsappService {
     if (result.outcome !== 'read') return result;
     const r = result.reading;
     const { tenantId } = input;
+    if (input.requireClient && !r.client) {
+      const { tag } = await this.tag(tenantId);
+      return {
+        outcome: 'unknown_client' as const,
+        message: r.clientNameRaw
+          ? `No client is called "${r.clientNameRaw}". Write the client's name after ${tag} on line one, as it is in LayerOne.`
+          : `It is not known which client this is for. Write the client's name after ${tag} on line one.`,
+      };
+    }
 
     const same = await this.sameMessageDraft(tenantId, r.dedupeKey, input.receivedAt);
     if (same) {
@@ -513,9 +530,12 @@ export class WhatsappService {
    * Spec step 4: pieces already on an open order for the same client. Uses the
    * Orders module's own duplicate check so both screens warn about the same things.
    */
-  async refreshDuplicates(draft: OrderDraftDocument) {
+  async refreshDuplicates(draft: OrderDraftDocument): Promise<boolean> {
     let warnings: Record<string, unknown>[] = [];
+    /** False when the check could not be run, which is not the same as "no duplicates". */
+    let checked = false;
     if (draft.status === 'pending' && draft.clientId) {
+      checked = true;
       const { byId } = await this.catalog(draft.tenantId);
       const lines = this.orderable(draft, byId);
       if (lines.length) {
@@ -526,6 +546,7 @@ export class WhatsappService {
           });
           warnings = res.warnings.filter((w) => w.orderId !== String(draft.targetOrderId ?? ''));
         } catch (e) {
+          checked = false;
           // Orders switched off for the farm, or an item changed under the draft: no check, no block.
           this.log.debug(`Duplicate check skipped for draft ${draft._id}: ${(e as Error).message}`);
         }
@@ -533,7 +554,7 @@ export class WhatsappService {
     }
     draft.duplicates = warnings;
     await draft.save();
-    return draft;
+    return checked;
   }
 
   /* ---------- views ---------- */
@@ -619,6 +640,7 @@ export class WhatsappService {
         order: o ? { id: String(o._id), ref: displayRef(o) } : null,
         targetOrder: target ? { id: String(target._id), ref: displayRef(target) } : null,
         approvedAt: d.approvedAt,
+        autoApproved: !!d.autoApproved,
         approvedBy: d.approvedBy ? (person.get(String(d.approvedBy)) ?? '') : '',
         rejectReason: d.rejectReason,
         rejectNote: d.rejectNote,
@@ -690,15 +712,17 @@ export class WhatsappService {
 
   async overview(tenantId: Oid) {
     const monday = weekStart(today());
-    const [{ tag, dueDateDefaultDays }, pending, approved, rejected, { byId }, connection] = await Promise.all([
+    const [{ tag, dueDateDefaultDays }, pending, approved, rejected, { byId }, connection, unmatched] = await Promise.all([
       this.tag(tenantId),
       this.drafts.find({ tenantId, status: 'pending' }).select('lines').lean(),
       // a day of slack for the farm's time zone, then counted by the farm's calendar day
       this.drafts.find({ tenantId, status: 'approved', approvedAt: { $gte: addDays(monday, -1) } }).select('approvedAt').lean(),
       this.drafts.countDocuments({ tenantId, status: 'rejected' }),
       this.catalog(tenantId),
-      this.connections.findOne({ tenantId, status: 'connected' }).lean(),
+      this.numbers.get({ kind: 'tenant', tenantId: oid(tenantId) }).lean(),
+      this.messages.countDocuments({ tenantId, inboxState: 'open' }),
     ]);
+    const canSend = !!connection && connection.status === 'connected' && connection.hasToken && !connection.needsRegistration;
     return {
       today: ymd(today()),
       tag,
@@ -710,13 +734,14 @@ export class WhatsappService {
         approvedThisWeek: approved.filter((d) => d.approvedAt && dayOf(d.approvedAt).getTime() >= monday.getTime()).length,
         rejected,
       },
+      /** Tagged messages waiting in the Unmatched inbox. */
+      unmatched,
       connection: {
-        /** paste: messages are pasted in by a person. Sending through the API is not built. */
-        mode: 'paste' as const,
-        /** Always false until Embedded Signup exists: the app cannot send through the Cloud API. */
-        connected: false,
-        /** A number whose incoming messages reach the webhook (none can be added from the app yet). */
-        receivingNumber: connection?.displayPhone ?? null,
+        /** api: the farm's own number can send through the Cloud API. paste: messages are pasted and sent by hand. */
+        mode: canSend ? ('api' as const) : ('paste' as const),
+        connected: canSend,
+        /** The farm's own number whose incoming messages reach the webhook. */
+        receivingNumber: connection && connection.status !== 'disconnected' ? connection.displayPhone : null,
         /** Whether the server has the two values the webhook needs. Says nothing about Meta approval. */
         webhookConfigured: !!(process.env.WHATSAPP_VERIFY_TOKEN && process.env.WHATSAPP_APP_SECRET),
       },
@@ -861,7 +886,7 @@ export class WhatsappService {
 
   /* ---------- approve ---------- */
 
-  async approve(me: AuthUser, id: string) {
+  async approve(me: AuthUser, id: string, opts: { auto?: boolean } = {}) {
     const tenantId = me.tenantId!;
     const found = await this.findDraft(tenantId, id);
     if (found.status !== 'pending') throw new BadRequestException(`This draft is already ${found.status}`);
@@ -963,7 +988,7 @@ export class WhatsappService {
       const leftOut = draft.lines.filter((l) => l.action === 'leave_out' && (l.qty >= 1 || l.itemId)).map(withQty);
 
       const order = (await this.core.orders.findOne({ _id: orderId, tenantId }).lean())!;
-      const contact = await this.optInContact(tenantId, client);
+      const contact = await optInContact(this.core, tenantId, client);
       const farm = await this.core.farmName(tenantId);
       const text = [
         draft.command === 'add'
@@ -984,6 +1009,20 @@ export class WhatsappService {
         via: 'app',
         body: text,
         template: 'order_confirmed',
+        // The same facts as the template's {{1}} to {{5}}, for sending outside the 24-hour window.
+        templateParams: [
+          templateValue(contact.firstName || client.name),
+          templateValue(orderRef),
+          templateValue(
+            [
+              `${draft.command === 'add' ? 'added: ' : ''}${included.map(withQty).join(', ')}`,
+              ...(leftOut.length ? [`not included: ${leftOut.join(', ')}`] : []),
+            ].join('; '),
+            600,
+          ),
+          templateValue(shortDate(order.dueDate)),
+          templateValue(farm),
+        ],
         linkedType: 'order',
         linkedId: order._id,
         // Prepared only. It becomes marked_sent when a person says they sent it.
@@ -992,7 +1031,9 @@ export class WhatsappService {
       });
 
       draft.status = 'approved';
-      draft.approvedBy = oid(me.id);
+      // An automatic approval names nobody: no person looked at it.
+      draft.approvedBy = opts.auto ? null : oid(me.id);
+      draft.autoApproved = !!opts.auto;
       draft.approvedAt = new Date();
       draft.orderId = order._id;
       draft.leftOut = leftOut;
@@ -1004,6 +1045,41 @@ export class WhatsappService {
     } catch (e) {
       await this.drafts.updateOne({ _id: found._id, tenantId }, { $set: { approvingAt: null } });
       throw e;
+    }
+  }
+
+  /**
+   * The farm's optional auto-approve. Only a brand-new order whose client is
+   * known, with every line a sure exact match (the catalog name or a learned
+   * alias), no note, no blocker, and a duplicate check that really ran and found
+   * nothing. Anything else stays a draft. The caller has already checked that
+   * the setting is on and that the sender may be trusted.
+   * Returns the order's reference when it was approved.
+   */
+  async autoApprove(tenantId: Oid, draftId: string, actingUserId: string | null): Promise<string | null> {
+    const draft = await this.findDraft(tenantId, draftId);
+    if (draft.status !== 'pending' || draft.command !== 'order' || !draft.clientId || draft.notes.length) return null;
+    const exact = (l: DraftLine) => l.action === 'include' && l.sure && !l.reason && l.qty >= 1 && (l.matchedBy === 'name' || l.matchedBy === 'alias');
+    if (!draft.lines.length || !draft.lines.every(exact)) return null;
+    const { byId } = await this.catalog(tenantId);
+    if (this.blockers(draft, byId).length) return null;
+    if (!(await this.core.clients.exists({ _id: draft.clientId, tenantId, active: true }))) return null;
+    if (!(await this.refreshDuplicates(draft)) || draft.duplicates.length) return null;
+    // The order is made in the name of the member who sent it, otherwise the farm's owner.
+    const user = actingUserId
+      ? await this.core.users.findOne({ _id: actingUserId, tenantId, active: true }).select('name email').lean()
+      : await this.core.users.findOne({ tenantId, role: Role.TenantAdmin, active: true }).sort({ createdAt: 1 }).select('name email').lean();
+    if (!user) return null;
+    try {
+      const done = await this.approve(
+        { id: String(user._id), tenantId: oid(tenantId), role: Role.TenantAdmin, name: user.name, email: user.email },
+        draftId,
+        { auto: true },
+      );
+      return done.order?.ref ?? '';
+    } catch (e) {
+      this.log.warn(`Auto-approve left draft ${draftId} for a person: ${(e as Error).message}`);
+      return null;
     }
   }
 
@@ -1022,32 +1098,16 @@ export class WhatsappService {
     return this.detail(me.tenantId!, draft.toObject());
   }
 
-  /* ---------- prepared messages (Stage A) ---------- */
-
-  /** A contact of the client who has agreed to WhatsApp messages; spec "Opt-in: record each contact's opt-in before sending". */
-  private async optInContact(tenantId: Oid, client: Lean<Client>) {
-    const contacts = await this.core.contacts.find({ tenantId, clientId: client._id }).sort({ createdAt: 1 }).lean();
-    const withPhone = contacts.filter((c) => c.phone.replace(/\D/g, '').length >= 10);
-    const ok = withPhone.filter((c) => c.whatsappOptIn);
-    const pick = ok.find((c) => c.receivesUpdates) ?? ok[0];
-    if (!pick) {
-      const reason = !contacts.length
-        ? `${client.name} has no contact yet. Add one in Clients & CRM, or copy the text.`
-        : !withPhone.length
-          ? `No contact of ${client.name} has a phone number. Add one in Clients & CRM, or copy the text.`
-          : `No contact of ${client.name} has a WhatsApp opt-in recorded, so there is no send link. Record the opt-in in Clients & CRM, or copy the text.`;
-      return { id: null, name: '', firstName: '', phone: '', reason };
-    }
-    let digits = pick.phone.replace(/\D/g, '');
-    // A bare 10-digit Indian mobile number needs the country code for wa.me.
-    if (digits.length === 10) digits = `91${digits}`;
-    return { id: pick._id, name: pick.name, firstName: pick.name.split(/\s+/)[0], phone: digits, reason: '' };
-  }
+  /* ---------- prepared messages: wa.me by hand, or the Cloud API ---------- */
 
   private async confirmationView(tenantId: Oid, m: Lean<WhatsappMessage>) {
     const client = m.clientId ? await this.core.clients.findOne({ _id: m.clientId, tenantId }).lean() : null;
     // Read again each time: an opt-in recorded after approval makes the link appear.
-    const contact = client ? await this.optInContact(tenantId, client) : { id: null, name: '', firstName: '', phone: '', reason: 'The client no longer exists.' };
+    const contact = client ? await optInContact(this.core, tenantId, client) : { id: null, name: '', firstName: '', phone: '', reason: 'The client no longer exists.' };
+    const api =
+      m.status === 'prepared' || m.status === 'failed'
+        ? await this.sender.option(tenantId, contact.phone, m.template, !!m.templateParams?.length)
+        : { available: false, mode: null, reason: '' };
     const [by] = m.sentBy ? await this.core.users.find({ tenantId, _id: m.sentBy }).select('name').lean() : [];
     return {
       messageId: String(m._id),
@@ -1062,7 +1122,21 @@ export class WhatsappService {
       waLink: contact.phone ? `https://wa.me/${contact.phone}?text=${encodeURIComponent(m.body)}` : null,
       /** Why there is no link, when there is none. */
       reason: contact.reason,
+      /** Whether "Send via API" can be used now, and how (free text or template). */
+      api,
+      /** How it went out through the API; '' when it did not. */
+      apiKind: m.apiKind ?? '',
+      error: m.errorText ?? '',
+      deliveredAt: m.deliveredAt ?? null,
+      readAt: m.readAt ?? null,
     };
+  }
+
+  /** "Send via API": a person's tap. Returns the confirmation card as it now stands. */
+  async sendViaApi(me: AuthUser, id: string) {
+    await this.sender.sendPrepared(me.tenantId!, me.id, id);
+    const m = await this.messages.findOne({ _id: id, tenantId: me.tenantId! }).lean();
+    return this.confirmationView(me.tenantId!, m!);
   }
 
   /** The person's tap: "I sent it". The app never marks a message as sent by itself. */
@@ -1071,7 +1145,8 @@ export class WhatsappService {
     const m = isValidObjectId(id) ? await this.messages.findOne({ _id: id, tenantId }) : null;
     if (!m) throw new NotFoundException('Message not found');
     if (m.direction !== 'out') throw new BadRequestException('Only a prepared outgoing message can be marked as sent');
-    if (m.status === 'prepared') {
+    // A failed API send can still be sent by hand.
+    if (m.status === 'prepared' || m.status === 'failed') {
       m.status = 'marked_sent';
       m.sentBy = oid(me.id);
       m.sentAt = new Date();

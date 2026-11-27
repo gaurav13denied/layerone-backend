@@ -126,6 +126,58 @@ export class PrinterSeen {
 }
 export const PrinterSeenSchema = SchemaFactory.createForClass(PrinterSeen);
 
+/* ---------- Idle time: what the watcher saw, kept for a limited time (see plan.idle.ts) ---------- */
+
+/** Idle records are removed after this, to keep the database small. */
+export const IDLE_RETENTION_DAYS = 400;
+
+/** The last saved look at a printer: where the next observed stretch starts. Lets a restart be seen as a gap. */
+@Schema({ versionKey: false })
+export class PrinterWatch {
+  @Prop({ type: Id, ref: 'Tenant', required: true, index: true }) tenantId: Types.ObjectId;
+  @Prop({ type: Id, ref: 'Printer', required: true, unique: true }) printerId: Types.ObjectId;
+  @Prop({ type: Date, required: true }) observedAt: Date;
+  @Prop({ type: String, required: true }) mode: string;
+}
+export const PrinterWatchSchema = SchemaFactory.createForClass(PrinterWatch);
+
+/** One unbroken, observed idle stretch inside working hours. */
+@Schema({ versionKey: false })
+export class IdlePeriod {
+  @Prop({ type: Id, ref: 'Tenant', required: true }) tenantId: Types.ObjectId;
+  @Prop({ type: Id, ref: 'Printer', required: true }) printerId: Types.ObjectId;
+  @Prop({ type: Id, ref: 'Location', default: null }) locationId: Types.ObjectId | null;
+  /** harvest_wait | idle_planned | idle_unplanned */
+  @Prop({ type: String, enum: ['harvest_wait', 'idle_planned', 'idle_unplanned'], required: true }) kind: string;
+  @Prop({ type: Date, required: true }) from: Date;
+  @Prop({ type: Date, required: true }) to: Date;
+  @Prop({ type: Number, required: true }) seconds: number;
+}
+export const IdlePeriodSchema = SchemaFactory.createForClass(IdlePeriod);
+IdlePeriodSchema.index({ tenantId: 1, printerId: 1, to: -1 });
+IdlePeriodSchema.index({ to: 1 }, { expireAfterSeconds: IDLE_RETENTION_DAYS * 86_400 });
+
+/** One printer's observed working time on one farm day: what reports add up. */
+@Schema({ versionKey: false })
+export class IdleDay {
+  @Prop({ type: Id, ref: 'Tenant', required: true }) tenantId: Types.ObjectId;
+  @Prop({ type: Id, ref: 'Printer', required: true }) printerId: Types.ObjectId;
+  /** "YYYY-MM-DD" in the farm's time zone. */
+  @Prop({ type: String, required: true }) day: string;
+  /** The same day at UTC midnight, for expiry. */
+  @Prop({ type: Date, required: true }) date: Date;
+  @Prop({ type: Number, default: 0 }) busySec: number;
+  @Prop({ type: Number, default: 0 }) harvestWaitSec: number;
+  @Prop({ type: Number, default: 0 }) idlePlannedSec: number;
+  @Prop({ type: Number, default: 0 }) idleUnplannedSec: number;
+  @Prop({ type: Number, default: 0 }) failedSec: number;
+  @Prop({ type: Number, default: 0 }) offlineSec: number;
+}
+export const IdleDaySchema = SchemaFactory.createForClass(IdleDay);
+IdleDaySchema.index({ tenantId: 1, day: 1, printerId: 1 });
+IdleDaySchema.index({ printerId: 1, day: 1 }, { unique: true });
+IdleDaySchema.index({ date: 1 }, { expireAfterSeconds: IDLE_RETENTION_DAYS * 86_400 });
+
 /* ---------- Plan week: one published plan per farm per week, plus drafts ---------- */
 @Schema({ timestamps: true })
 export class PlanWeek {

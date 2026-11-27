@@ -6,6 +6,8 @@ import { FilamentService } from '../filament/filament.service.js';
 import { OrdersCore, dayOf, displayRef, itemLabel, ymd } from '../orders/orders.core.js';
 import { OrdersSummaryService } from '../orders/orders.summary.js';
 import { DEFAULT_HOURS_PER_DAY } from '../plan/plan.generator.js';
+import { IdleService } from '../plan/plan.idle.service.js';
+import { STALE_STATUS_MINUTES } from '../plan/plan.idle.js';
 import { PlanService } from '../plan/plan.service.js';
 import { CHANNEL_LABEL } from '../shop/shop.schemas.js';
 import { ShopService } from '../shop/shop.service.js';
@@ -108,6 +110,7 @@ export class ReportsService {
     private readonly plan: PlanService,
     private readonly filament: FilamentService,
     private readonly shop: ShopService,
+    private readonly idle: IdleService,
   ) {}
 
   today(): string {
@@ -345,12 +348,16 @@ export class ReportsService {
   /* ====================================================================== */
 
   private async production(t: Oid, r: Range, today: string) {
-    const [jobs, printers, names, waiting] = await Promise.all([
+    const [jobs, printers, names, waiting, idle] = await Promise.all([
       this.plan.jobs.find({ tenantId: t, startedAt: { $gte: r.start, $lt: r.end }, result: { $ne: 'printing' } }).lean(),
       this.plan.printers.find({ tenantId: t }).sort({ name: 1 }).select('name model active').lean(),
       this.core.names(t),
       this.plan.jobs.countDocuments({ tenantId: t, result: 'done', harvestedAt: null }),
+      this.idle.summary(t, r.from, r.to),
     ]);
+    /** False when the watcher saw nothing in the range: then no idle figure is shown at all. */
+    const watched = idle.total.idleHours !== null;
+    const idleOf = new Map(idle.printers.map((p) => [p.printerId, p]));
     // a day that has not come yet offers no hours
     const elapsedDays = daysOf(r).filter((d) => d <= today).length;
     const perPrinterAvailable = elapsedDays * DEFAULT_HOURS_PER_DAY;
@@ -374,9 +381,18 @@ export class ReportsService {
           availableHours: perPrinterAvailable,
           usePct: usePct(busy, perPrinterAvailable),
           harvestWaitHours: round1(sum(waits)),
+          // idle columns only when something was observed in the range; null = this printer was not
+          ...(watched
+            ? {
+                idleWaitingHours: idleOf.get(id(p._id))?.waitingToHarvestHours ?? null,
+                idlePlannedHours: idleOf.get(id(p._id))?.idleWorkPlannedHours ?? null,
+                idleNothingHours: idleOf.get(id(p._id))?.idleNothingPlannedHours ?? null,
+                observedPct: idleOf.get(id(p._id))?.observedPct ?? null,
+              }
+            : {}),
         };
       })
-      .filter((p) => p.active || p.jobs > 0);
+      .filter((p) => p.active || p.jobs > 0 || p.idleWaitingHours != null);
 
     const failed = jobs.filter((j) => j.result === 'failed');
     const tally = (keys: string[]) => {
@@ -415,15 +431,44 @@ export class ReportsService {
         avgHarvestWaitHours: avg(waits),
         harvestsConfirmed: waits.length,
         waitingNow: waiting,
-        /** Not derivable: nothing logs why a printer sat idle. */
-        idleHours: null,
-        idleNothingPlannedHours: null,
+        /** Observed idle time inside working hours; null (not zero) when nothing was observed. */
+        idleHours: idle.total.idleHours,
+        idleNothingPlannedHours: idle.total.idleNothingPlannedHours,
+        ...(watched
+          ? {
+              waitingToHarvestHours: idle.total.waitingToHarvestHours,
+              idleWorkPlannedHours: idle.total.idleWorkPlannedHours,
+              observedHours: idle.total.observedHours,
+              offlineHours: idle.total.offlineHours,
+              workingHours: idle.total.workingHours,
+              observedPct: idle.total.observedPct,
+            }
+          : {}),
       },
       charts: {
         byDay,
         failuresByPrinter: tally(failed.map((j) => printerName.get(id(j.printerId)) ?? 'Removed printer')),
         failuresByItem: tally(failed.map(itemOf)),
         failuresByReason: tally(failed.map((j) => j.failureReason || 'No reason given')),
+        ...(watched
+          ? {
+              idleByKind: [
+                { label: 'Waiting to be harvested', count: idle.total.waitingToHarvestHours! },
+                { label: 'Idle, work planned', count: idle.total.idleWorkPlannedHours! },
+                { label: 'Idle, nothing planned', count: idle.total.idleNothingPlannedHours! },
+              ],
+              idleByPrinter: idle.printers
+                .filter((p) => p.idleHours !== null)
+                .map((p) => ({
+                  label: p.printer,
+                  waiting: p.waitingToHarvestHours!,
+                  planned: p.idleWorkPlannedHours!,
+                  nothing: p.idleNothingPlannedHours!,
+                  observedPct: p.observedPct,
+                }))
+                .sort((a, b) => b.waiting + b.planned + b.nothing - (a.waiting + a.planned + a.nothing) || a.label.localeCompare(b.label)),
+            }
+          : {}),
         results: [
           { label: 'Finished', count: done },
           { label: 'Failed', count: failed.length },
@@ -434,7 +479,13 @@ export class ReportsService {
         columns: [
           col('printer', 'Printer'), col('model', 'Model'), col('jobs', 'Jobs', 'number'), col('done', 'Finished', 'number'), col('failed', 'Failed', 'number'),
           col('unknown', 'Unknown', 'number'), col('busyHours', 'Busy hours', 'hours'), col('availableHours', 'Available hours', 'hours'),
-          col('usePct', 'Use %', 'pct'), col('harvestWaitHours', 'Waiting for harvest (h)', 'hours'),
+          col('usePct', 'Use %', 'pct'), col('harvestWaitHours', watched ? 'Finish to confirm (h)' : 'Waiting for harvest (h)', 'hours'),
+          ...(watched
+            ? [
+                col('idleWaitingHours', 'Idle: to be harvested', 'hours'), col('idlePlannedHours', 'Idle: work planned', 'hours'),
+                col('idleNothingHours', 'Idle: nothing planned', 'hours'), col('observedPct', 'Observed %', 'pct'),
+              ]
+            : []),
         ],
         rows: rows.map(({ active: _a, ...p }) => (void _a, p)),
       },
@@ -442,7 +493,16 @@ export class ReportsService {
         `Printer use % = busy hours from the job log ÷ available hours. Available hours are ${DEFAULT_HOURS_PER_DAY} a day per active printer (the weekly plan's default working day) for each day of the range up to today.`,
         'Jobs are counted in the range by when they started; a job still printing is not counted.',
         'Waiting for harvest is the time from a plate finishing to a person confirming the harvest. Plates not confirmed yet are shown as "waiting now" and are not in the hours.',
-        'Idle time with nothing planned cannot be reported yet: the app does not log idle time or its reason, so no figure is shown rather than a guess.',
+        ...(watched
+          ? [
+              `Idle time is only what the app actually watched, inside each location's working hours. In this range it watched ${idle.total.observedPct ?? 0}% of the working hours (${idle.total.observedHours} of ${idle.total.workingHours} printer-hours); the rest is unknown and is neither busy nor idle in these figures.`,
+              'Waiting to be harvested = a finished plate not yet confirmed or cleared. Idle with work planned = free while the published weekly plan still had work for that printer. Idle with nothing planned = free with no such work.',
+              `Time is not watched while the server is asleep or restarting, or while a connected printer has sent no status for ${STALE_STATUS_MINUTES} minutes. Offline time (${idle.total.offlineHours} h here) is not counted as idle.`,
+              'Finish to confirm counts all hours, nights included, from a plate finishing to the harvest being confirmed.',
+            ]
+          : [
+              'Idle time with nothing planned cannot be reported yet: no printer was watched in working hours in this range, so no figure is shown rather than a guess. Idle time is recorded from the day this was switched on, while the server is awake.',
+            ]),
       ],
     };
   }

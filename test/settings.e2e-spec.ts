@@ -1,5 +1,5 @@
 import { getModelToken } from '@nestjs/mongoose';
-import type { Model } from 'mongoose';
+import { type Model, Types } from 'mongoose';
 import { bootApp } from './helpers.js';
 
 interface Loc { id: string; name: string; isDefault: boolean; active: boolean; courier: string; autoDelivered: boolean; opensAt: string; closesAt: string; packingBufferDays: number; deliveryDays: number }
@@ -287,7 +287,8 @@ describe('settings', () => {
     const by = Object.fromEntries(list.map((c) => [c.key, c]));
     expect(by.bambu).toMatchObject({ status: 'not_connected', count: 0, href: '/app/printing' });
     expect(by.connector).toMatchObject({ status: 'not_connected', count: 0, lastSeenAt: null, href: '/app/printing' });
-    for (const key of ['whatsapp', 'shiprocket', 'amazon', 'flipkart', 'website', 'google_calendar', 'razorpay', 'claude', 'tally']) {
+    expect(by.whatsapp).toMatchObject({ status: 'not_connected', count: 0, lastSeenAt: null, href: '/app/whatsapp?tab=connection' });
+    for (const key of ['shiprocket', 'amazon', 'flipkart', 'website', 'google_calendar', 'razorpay', 'claude', 'tally']) {
       expect(by[key].status, key).toBe('not_available');
       expect(by[key].note, key).toMatch(/not built yet/);
       expect(by[key].count).toBe(0);
@@ -335,9 +336,41 @@ describe('settings', () => {
     expect(c.connector).toMatchObject({ status: 'attention', count: 1 });
 
     // every other service still is not available, and the other farm sees none of it
-    expect(Object.values(c).filter((x) => x.status === 'not_available')).toHaveLength(9);
+    expect(Object.values(c).filter((x) => x.status === 'not_available')).toHaveLength(8);
     const o = await get(other);
     expect(o.bambu).toMatchObject({ status: 'not_connected', count: 0 });
     expect(o.connector).toMatchObject({ status: 'not_connected', count: 0, lastSeenAt: null });
+  });
+
+  it("connections: WhatsApp follows the farm's own connection record", async () => {
+    const farm = await t.newFarm('ConnWa');
+    const other = await t.newFarm('ConnWaOther');
+    const wa = async (f: typeof farm) => ((await f.get('/settings/connections').expect(200)).body as Conn[]).find((c) => c.key === 'whatsapp')!;
+    const numbers = model('WhatsappConnection');
+    const tenantId = new Types.ObjectId(farm.tenantId);
+    // the shared LayerOne number is nobody's own connection
+    await numbers.create({ kind: 'platform', tenantId: null, phoneNumberId: 'PN-SHARED', status: 'connected', hasToken: true });
+    expect(await wa(farm)).toMatchObject({ status: 'not_connected', count: 0 });
+
+    const inbound = new Date('2026-11-01T10:00:00Z');
+    await numbers.create({ kind: 'tenant', tenantId, phoneNumberId: 'PN-OWN', displayPhone: '+91 20000 00000', status: 'connected', hasToken: true, lastInboundAt: inbound });
+    expect(await wa(farm)).toMatchObject({ status: 'connected', count: 1, note: '+91 20000 00000 is connected', lastSeenAt: inbound.toISOString() });
+    expect(await wa(other)).toMatchObject({ status: 'not_connected', count: 0 });
+
+    const set = (fields: Record<string, unknown>) => numbers.updateOne({ tenantId }, { $set: fields });
+    await set({ status: 'error', lastError: 'The access token has expired' });
+    expect(await wa(farm)).toMatchObject({ status: 'attention', note: '+91 20000 00000: The access token has expired' });
+    await set({ status: 'connected', lastError: '', needsRegistration: true });
+    expect((await wa(farm)).status).toBe('attention');
+    // a row that can receive but has no token cannot send: not "connected"
+    await set({ needsRegistration: false, hasToken: false });
+    expect((await wa(farm)).status).toBe('attention');
+    await set({ status: 'disconnected' });
+    expect(await wa(farm)).toMatchObject({ status: 'not_connected', count: 0 });
+
+    // module switched off
+    await set({ status: 'connected', hasToken: true });
+    await (await t.superAdmin()).patch(`/admin/tenants/${farm.tenantId}`, { modules: ['orders'] }).expect(200);
+    expect(await wa(farm)).toMatchObject({ status: 'not_connected', href: null });
   });
 });

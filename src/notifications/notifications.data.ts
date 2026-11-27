@@ -1,5 +1,6 @@
 import type { Model, Types } from 'mongoose';
 import type { BillingService } from '../billing/billing.service.js';
+import type { FollowUp } from '../crm/client-page.schemas.js';
 import type { Supplier, SupplierBill } from '../filament/filament.schemas.js';
 import type { FilamentService } from '../filament/filament.service.js';
 import { ZERO, dayOf, displayRef, type Markers, type OrdersCore } from '../orders/orders.core.js';
@@ -38,6 +39,7 @@ export interface RuleSources {
   printers: Model<Printer>;
   supplierBills: Model<SupplierBill>;
   suppliers: Model<Supplier>;
+  followUps: Model<FollowUp>;
 }
 
 /**

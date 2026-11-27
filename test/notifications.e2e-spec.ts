@@ -86,13 +86,14 @@ describe('notification rules engine', () => {
 
   /* ====================== the catalogue ====================== */
 
-  it('has one rule for every catalogue row it can compute, and names the one it cannot', () => {
+  it('has one rule for every row of the catalogue', () => {
     expect(RULES.map((r) => `${r.area}/${r.type}/${r.level}`).sort()).toEqual([
       'billing/bill_overdue/attention',
       'billing/bill_part_paid/attention',
       'billing/bill_ready/attention',
       'billing/price_missing/urgent',
       'crm/billing_details_missing/attention',
+      'crm/follow_up_due/info',
       'delivery/awb_missing/attention',
       'delivery/parcel_late/attention',
       'delivery/parcel_returned/urgent',
@@ -119,14 +120,17 @@ describe('notification rules engine', () => {
       'reports/weekly_digest/info',
       'shop/dispatch_today/attention',
       'shop/low_shelf_stock/attention',
+      'whatsapp/whatsapp_connection_error/urgent',
+      'whatsapp/whatsapp_unmatched/attention',
     ]);
     expect(new Set(RULES.map((r) => r.type)).size).toBe(RULES.length);
     for (const r of RULES) {
       expect(r.audienceRoles).toContain('tenant_admin');
       expect(r.modules.length).toBeGreaterThan(0);
-      expect(r.href('abc')).toMatch(/^\/app\/[a-z-]+\?/);
+      // CRM rows open the client page; every other screen takes the record as a query string
+      expect(r.href('abc')).toMatch(r.area === 'crm' ? /^\/app\/crm\/abc$/ : /^\/app\/[a-z-]+\?/);
     }
-    expect(NOT_IMPLEMENTED.map((n) => `${n.area}/${n.notification}`)).toEqual(['crm/Follow-up due']);
+    expect(NOT_IMPLEMENTED).toEqual([]);
   });
 
   it('keeps one open row per condition with a unique index', async () => {
@@ -209,7 +213,7 @@ describe('notification rules engine', () => {
     const missing = await check(farm, 'billing_details_missing');
     expect(missing).toHaveLength(1);
     expect(missing[0]).toMatchObject({ area: 'crm', level: 'attention', recordType: 'client', recordId: kala.id, title: 'Kala Gifts has no GSTIN on file' });
-    expect((await seen(farm)).find((n) => n.type === 'billing_details_missing')!.href).toBe(`/app/crm?client=${kala.id}`);
+    expect((await seen(farm)).find((n) => n.type === 'billing_details_missing')!.href).toBe(`/app/crm/${kala.id}`);
 
     await farm.patch(`/clients/${kala.id}`, { gstin: '27AAACK1234A1Z9' }).expect(200);
     expect(await check(farm, 'billing_details_missing')).toEqual([]);
@@ -738,6 +742,58 @@ describe('notification rules engine', () => {
     expect((await model('NotificationRun').findOne({ tenantId: tid }).lean()).lastRunAt.getTime()).toBeGreaterThan(firstRun.lastRunAt.getTime());
     // the scheduled job covers every active farm
     expect(await engine.runAll()).toBeGreaterThan(1);
+  });
+
+  /* ====================== WhatsApp ====================== */
+
+  it('whatsapp: unmatched messages and a broken connection open for the right people and resolve themselves', async () => {
+    const { farm, client } = await base('WaAlerts');
+    const manager = await farm.member('manager');
+    const packer = await farm.member('packer');
+    const tid = oid(farm.tenantId);
+    const message = await model('WhatsappMessage').create({
+      tenantId: tid, direction: 'in', via: 'webhook', status: 'received', fromPhone: '919876543210', body: '#ORDER\nsomething unclear',
+      receivedAt: new Date(), clientId: oid(client.id), inboxState: 'open', inboxReason: 'unreadable', inboxDetail: 'No line could be read',
+    });
+
+    let rows = await check(farm, 'whatsapp_unmatched');
+    expect(rows).toMatchObject([{
+      area: 'whatsapp', level: 'attention', title: 'WhatsApp message needs attention', detail: 'Orbit Toys · No line could be read',
+      recordType: 'whatsappMessage', recordId: String(message._id), audienceRoles: ['tenant_admin', 'manager'],
+    }]);
+    for (const who of [farm, manager]) {
+      expect((await seen(who)).find((n) => n.type === 'whatsapp_unmatched')).toMatchObject({ href: `/app/whatsapp?tab=unmatched&message=${String(message._id)}` });
+    }
+    expect((await seen(packer)).filter((n) => n.area === 'whatsapp')).toEqual([]);
+    const tile = (await farm.get('/dashboard').expect(200)).body.tiles.find((x: { key: string }) => x.key === 'whatsapp');
+    expect(tile.level).toBe('attention');
+
+    await farm.post(`/whatsapp/unmatched/${String(message._id)}/dismiss`).expect(200);
+    expect(await check(farm, 'whatsapp_unmatched')).toEqual([]);
+
+    // the farm's own number in error; a healthy one and the shared number raise nothing
+    await model('WhatsappConnection').create({ kind: 'platform', tenantId: null, phoneNumberId: 'PN-SHARED-N', status: 'error', lastError: 'shared' });
+    await model('WhatsappConnection').create({ kind: 'tenant', tenantId: tid, phoneNumberId: 'PN-ALERT', displayPhone: '+91 20000 00001', status: 'connected', hasToken: true });
+    expect(await check(farm, 'whatsapp_connection_error')).toEqual([]);
+    await model('WhatsappConnection').updateOne({ tenantId: tid }, { $set: { status: 'error', lastError: 'The access token has expired' } });
+    rows = await check(farm, 'whatsapp_connection_error');
+    expect(rows).toMatchObject([{
+      area: 'whatsapp', level: 'urgent', title: 'WhatsApp connection error', detail: '+91 20000 00001 · The access token has expired', audienceRoles: ['tenant_admin'],
+    }]);
+    expect((await seen(farm)).find((n) => n.type === 'whatsapp_connection_error')!.href).toContain('/app/whatsapp?tab=connection');
+    expect((await seen(manager)).filter((n) => n.type === 'whatsapp_connection_error')).toEqual([]);
+    // another farm is told nothing
+    const other = await t.newFarm('WaAlertsOther');
+    expect(await check(other, 'whatsapp_connection_error')).toEqual([]);
+
+    await model('WhatsappConnection').updateOne({ tenantId: tid }, { $set: { status: 'connected', lastError: '' } });
+    expect(await check(farm, 'whatsapp_connection_error')).toEqual([]);
+
+    // module off: nothing is produced and what was open closes
+    await model('WhatsappConnection').updateOne({ tenantId: tid }, { $set: { status: 'error' } });
+    expect(await check(farm, 'whatsapp_connection_error')).toHaveLength(1);
+    await setModules(farm, ['orders']);
+    expect(await check(farm, 'whatsapp_connection_error')).toEqual([]);
   });
 
   /* ====================== who sees what, and module switches ====================== */

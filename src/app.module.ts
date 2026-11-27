@@ -6,10 +6,18 @@ import { join } from 'node:path';
 import { mkdirSync } from 'node:fs';
 import { AdminController } from './admin/admin.js';
 import { AppController } from './app.controller.js';
-import { AuthController, AuthService } from './auth/auth.js';
+import { AccountService } from './auth/account.js';
+import { AuthController } from './auth/auth.controller.js';
+import { AuthService } from './auth/auth.js';
+import { TokenService } from './auth/tokens.js';
+import { MailModule } from './mail/mail.module.js';
+import { RateLimitGuard } from './security/rate-limit.js';
+import { SecurityModule } from './security/security.module.js';
 import { AuthGuard } from './common/auth.guard.js';
 import { DashboardController } from './dashboard/dashboard.js';
 import { CrmModule } from './crm/crm.module.js';
+import { AuditModule } from './audit/audit.module.js';
+import { ImporterModule } from './importer/importer.module.js';
 import { OrdersModule } from './orders/orders.module.js';
 import { FilamentModule } from './filament/filament.module.js';
 import { SettingsModule } from './settings/settings.module.js';
@@ -23,6 +31,8 @@ import { NotificationsModule } from './notifications/notifications.module.js';
 import { PrintersModule } from './printers/printers.js';
 import { LeadsController } from './leads/leads.js';
 import {
+  AuthToken,
+  AuthTokenSchema,
   Lead,
   LeadSchema,
   Notification,
@@ -65,9 +75,14 @@ async function mongoUri(): Promise<string> {
       { name: User.name, schema: UserSchema },
       { name: Notification.name, schema: NotificationSchema },
       { name: Lead.name, schema: LeadSchema },
+      { name: AuthToken.name, schema: AuthTokenSchema },
     ]),
+    MailModule,
+    SecurityModule,
     PrintersModule,
     CrmModule,
+    AuditModule,
+    ImporterModule,
     OrdersModule,
     FilamentModule,
     SettingsModule,
@@ -98,6 +113,14 @@ async function mongoUri(): Promise<string> {
     DashboardController,
     LeadsController,
   ],
-  providers: [AuthService, SeedService, { provide: APP_GUARD, useClass: AuthGuard }],
+  providers: [
+    AuthService,
+    AccountService,
+    TokenService,
+    SeedService,
+    // order matters: requests are counted before anyone is signed in
+    { provide: APP_GUARD, useClass: RateLimitGuard },
+    { provide: APP_GUARD, useClass: AuthGuard },
+  ],
 })
 export class AppModule {}

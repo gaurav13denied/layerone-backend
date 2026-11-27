@@ -610,22 +610,22 @@ describe('WhatsApp order intake: messages, drafts, approval and the inert webhoo
     const farm = await t.newFarm('Summary');
     const { client } = await seed(farm);
     const summary = t.app.get(WhatsappSummaryService, { strict: false });
-    expect(await summary.forTenant(farm.tenantId)).toEqual({ pendingDrafts: 0, unknownItemDrafts: 0, connected: false });
+    expect(await summary.forTenant(farm.tenantId)).toEqual({ pendingDrafts: 0, unknownItemDrafts: 0, unmatched: 0, connected: false });
 
     const clean = await pasteDraft(farm, '#ORDER\nRing stand x 30', client.id);
     const unknown = await pasteDraft(farm, '#ORDER\nMoon lamp 2\nGlow orb 3', client.id);
     await pasteDraft(farm, '#ORDER\nStar map 1', client.id);
-    expect(await summary.forTenant(farm.tenantId)).toEqual({ pendingDrafts: 3, unknownItemDrafts: 2, connected: false });
-    expect(await summary.forTenant(new Types.ObjectId(farm.tenantId))).toEqual({ pendingDrafts: 3, unknownItemDrafts: 2, connected: false });
+    expect(await summary.forTenant(farm.tenantId)).toEqual({ pendingDrafts: 3, unknownItemDrafts: 2, unmatched: 0, connected: false });
+    expect(await summary.forTenant(new Types.ObjectId(farm.tenantId))).toEqual({ pendingDrafts: 3, unknownItemDrafts: 2, unmatched: 0, connected: false });
 
     // leaving the unknown lines out, approving and rejecting all move the numbers
     await farm.patch(`/whatsapp/drafts/${unknown.id}`, { lines: [{ id: unknown.lines[0].id, action: 'leave_out' }] }).expect(200);
     expect((await summary.forTenant(farm.tenantId)).unknownItemDrafts).toBe(2);
     await farm.patch(`/whatsapp/drafts/${unknown.id}`, { lines: [{ id: unknown.lines[1].id, action: 'new_item' }] }).expect(200);
-    expect(await summary.forTenant(farm.tenantId)).toEqual({ pendingDrafts: 3, unknownItemDrafts: 1, connected: false });
+    expect(await summary.forTenant(farm.tenantId)).toEqual({ pendingDrafts: 3, unknownItemDrafts: 1, unmatched: 0, connected: false });
     await farm.post(`/whatsapp/drafts/${clean.id}/approve`).expect(201);
     await farm.post(`/whatsapp/drafts/${unknown.id}/reject`, { reason: 'not_an_order' }).expect(201);
-    expect(await summary.forTenant(farm.tenantId)).toEqual({ pendingDrafts: 1, unknownItemDrafts: 1, connected: false });
+    expect(await summary.forTenant(farm.tenantId)).toEqual({ pendingDrafts: 1, unknownItemDrafts: 1, unmatched: 0, connected: false });
 
     const o = (await farm.get('/whatsapp/overview').expect(200)).body;
     expect(o.kpis).toEqual({ pending: 1, linesNeedingDecision: 1, approvedThisWeek: 1, rejected: 1 });
@@ -700,6 +700,30 @@ describe('WhatsApp order intake: messages, drafts, approval and the inert webhoo
       const ok = await send(body).expect(200);
       expect(ok.body).toEqual({ stored: 1, repeated: 0, drafts: 1, ignored: 0 });
       expect(await drafts()).toBe(1);
+    });
+
+    it('takes a signed webhook body up to 3 MB, and keeps the small limit on every other route', async () => {
+      process.env.WHATSAPP_APP_SECRET = SECRET;
+      const farm = await t.newFarm('HookBig');
+      await seed(farm);
+      await connect(farm, 'PN-BIG');
+      // the harness app (t) is set up the way main.ts sets up production
+      const post = (bytes: string, signed = bytes) =>
+        t.http().post('/api/whatsapp/webhook').set('Content-Type', 'application/json').set('X-Hub-Signature-256', signBody(signed, SECRET)).send(bytes);
+      /** About `size` bytes, with characters whose exact bytes matter to the signature. */
+      const sized = (size: number) =>
+        JSON.stringify({ ...payload('PN-BIG', { messages: [text(waId(), '919876543210', '#ORDER\nRing stand x 30')] }), padding: 'é/'.repeat(size / 3) });
+
+      const big = sized(1_500_000);
+      expect(Buffer.byteLength(big)).toBeGreaterThan(1_400_000);
+      expect((await post(big).expect(200)).body).toEqual({ stored: 1, repeated: 0, drafts: 1, ignored: 0 });
+      // the signature is still checked against the exact bytes
+      await post(big, `${big} `).expect(403);
+      // over 3 MB is refused
+      await post(sized(3_300_000)).expect(413);
+      // elsewhere the default limit stands, signed in or not
+      await farm.post('/whatsapp/preview', { text: '#ORDER', padding: 'x'.repeat(150_000) }).expect(413);
+      await t.http().post('/api/auth/login').send({ email: 'a@test.local', password: 'x'.repeat(150_000) }).expect(413);
     });
 
     it('routes by phone number id, saves each message once, and drafts only tagged messages', async () => {

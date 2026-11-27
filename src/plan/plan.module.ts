@@ -10,8 +10,15 @@ import { SettingsModule } from '../settings/settings.module.js';
 import { ShopModule } from '../shop/shop.module.js';
 import { ShopService } from '../shop/shop.service.js';
 import { nextJobsFor, setRestockSource } from './plan.hooks.js';
+import { IdleService } from './plan.idle.service.js';
 import { PrintingService } from './plan.printing.js';
 import {
+  IdleDay,
+  IdleDaySchema,
+  IdlePeriod,
+  IdlePeriodSchema,
+  PrinterWatch,
+  PrinterWatchSchema,
   ItemProfile,
   ItemProfileSchema,
   JobNameLink,
@@ -54,11 +61,14 @@ import { PlanController, PrintingController } from './plan.js';
       { name: PlanWeek.name, schema: PlanWeekSchema },
       { name: PlanRow.name, schema: PlanRowSchema },
       { name: WeeklyReview.name, schema: WeeklyReviewSchema },
+      { name: PrinterWatch.name, schema: PrinterWatchSchema },
+      { name: IdlePeriod.name, schema: IdlePeriodSchema },
+      { name: IdleDay.name, schema: IdleDaySchema },
     ]),
   ],
   controllers: [PlanController, PrintingController],
-  providers: [PlanService, PrintingService, PlanSummaryService],
-  exports: [MongooseModule, PlanService, PrintingService, PlanSummaryService],
+  providers: [PlanService, PrintingService, PlanSummaryService, IdleService],
+  exports: [MongooseModule, PlanService, PrintingService, PlanSummaryService, IdleService],
 })
 export class PlanModule implements OnModuleInit, OnModuleDestroy {
   constructor(

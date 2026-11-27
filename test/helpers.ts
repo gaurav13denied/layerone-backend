@@ -2,6 +2,7 @@ import { type INestApplication, ValidationPipe } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { MongoMemoryServer } from 'mongodb-memory-server';
 import request from 'supertest';
+import { configureApp } from '../src/security/configure-app.js';
 
 /**
  * Shared harness for every e2e / regression test.
@@ -26,12 +27,15 @@ export async function bootApp() {
   process.env.SEED_DEMO = 'false';
   process.env.SUPER_ADMIN_EMAIL = SUPER.email;
   process.env.SUPER_ADMIN_PASSWORD = SUPER.password;
+  // rate limits are off unless a test file sets this to 'true' before bootApp()
+  process.env.RATE_LIMIT_ENABLED ??= 'false';
 
   const { AppModule } = await import('../src/app.module.js');
   const moduleRef = await Test.createTestingModule({ imports: [AppModule] }).compile();
   const app: INestApplication = moduleRef.createNestApplication({ rawBody: true });
   // keep in step with src/main.ts
   app.setGlobalPrefix('api');
+  configureApp(app);
   app.useGlobalPipes(new ValidationPipe({ whitelist: true, transform: true }));
   await app.init();
   const http = () => request(app.getHttpServer());

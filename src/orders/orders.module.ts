@@ -1,10 +1,12 @@
 import { Module } from '@nestjs/common';
 import { MongooseModule } from '@nestjs/mongoose';
 import { CrmModule } from '../crm/crm.module.js';
+import { FilesModule } from '../files/files.js';
 import { Tenant, TenantSchema, User, UserSchema } from '../schemas/index.js';
 import { SettingsModule } from '../settings/settings.module.js';
 import { OrdersCore } from './orders.core.js';
 import { ShiprocketTrackingAdapter } from './orders.courier.js';
+import { OrderFilesController } from './orders.files.js';
 import { DeliveryController, OrdersController } from './orders.js';
 import {
   Harvest,
@@ -31,6 +33,7 @@ import { OrdersSummaryService } from './orders.summary.js';
   imports: [
     CrmModule,
     SettingsModule,
+    FilesModule,
     MongooseModule.forFeature([
       { name: Tenant.name, schema: TenantSchema },
       { name: User.name, schema: UserSchema },
@@ -42,7 +45,7 @@ import { OrdersSummaryService } from './orders.summary.js';
       { name: TrackingEvent.name, schema: TrackingEventSchema },
     ]),
   ],
-  controllers: [OrdersController, DeliveryController],
+  controllers: [OrdersController, DeliveryController, OrderFilesController],
   providers: [OrdersCore, OrdersSummaryService, ShiprocketTrackingAdapter],
   exports: [MongooseModule, OrdersCore, OrdersSummaryService],
 })

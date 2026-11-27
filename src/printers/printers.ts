@@ -14,7 +14,7 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import { InjectModel, MongooseModule } from '@nestjs/mongoose';
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import {
   ArrayMaxSize,
   IsArray,
@@ -28,6 +28,7 @@ import {
   MaxLength,
   Min,
   MinLength,
+  ValidateIf,
   ValidateNested,
 } from 'class-validator';
 import { Model, isValidObjectId } from 'mongoose';
@@ -37,6 +38,7 @@ import { Role, TENANT_ROLES } from '../common/constants.js';
 import { Tenant, TenantSchema } from '../schemas/index.js';
 import { BambuController, BambuService, REFRESH_MINUTES } from './bambu.js';
 import {
+  ADDRESS_CONNECTIONS,
   CONNECTIONS,
   CONNECTION_KEYS,
   Connector,
@@ -46,6 +48,7 @@ import {
   PrinterAccount,
   PrinterAccountSchema,
   PrinterSchema,
+  addressSerial,
 } from './printers.schemas.js';
 
 const WRITE = [Role.TenantAdmin, Role.Manager];
@@ -58,10 +61,15 @@ class AccountDto {
   @IsOptional() @IsString() @MaxLength(200) identifier?: string;
   @IsOptional() @IsString() @MaxLength(60) location?: string;
 }
+const Trim = () => Transform(({ value }: { value: unknown }) => (typeof value === 'string' ? value.trim() : value));
+/** For PATCH: a field may be left out, but not sent as null. */
+const Sent = () => ValidateIf((_: object, value: unknown) => value !== undefined);
+
+/** The connection type cannot change: add a new account for that. */
 class UpdateAccountDto {
-  @IsOptional() @IsString() @MinLength(2) @MaxLength(80) label?: string;
-  @IsOptional() @IsString() @MaxLength(200) identifier?: string;
-  @IsOptional() @IsString() @MaxLength(60) location?: string;
+  @Sent() @Trim() @IsString() @MinLength(2) @MaxLength(80) label?: string;
+  @Sent() @Trim() @IsString() @MaxLength(200) identifier?: string;
+  @Sent() @Trim() @IsString() @MaxLength(60) location?: string;
 }
 class PrinterDto {
   @IsString() @MinLength(1) @MaxLength(60) name: string;
@@ -73,11 +81,11 @@ class PrinterDto {
   @IsOptional() @IsString() @MaxLength(60) location?: string;
 }
 class UpdatePrinterDto {
-  @IsOptional() @IsString() @MinLength(1) @MaxLength(60) name?: string;
-  @IsOptional() @IsString() @MaxLength(60) model?: string;
-  @IsOptional() @IsBoolean() hasAMS?: boolean;
-  @IsOptional() @IsString() @MaxLength(60) location?: string;
-  @IsOptional() @IsBoolean() active?: boolean;
+  @Sent() @Trim() @IsString() @MinLength(1) @MaxLength(60) name?: string;
+  @Sent() @Trim() @IsString() @MaxLength(60) model?: string;
+  @Sent() @IsBoolean() hasAMS?: boolean;
+  @Sent() @Trim() @IsString() @MaxLength(60) location?: string;
+  @Sent() @IsBoolean() active?: boolean;
 }
 class StateDto {
   @IsIn(['printing', 'harvest', 'idle', 'failed']) state: string;
@@ -128,13 +136,21 @@ export class PrintersController {
     return doc;
   }
 
+  /** A printer that has not been deleted. */
+  private async findPrinter(me: AuthUser, id: string) {
+    const p = await this.find(this.printers, me, id, 'Printer');
+    if (p.removedAt) throw new NotFoundException('Printer not found');
+    return p;
+  }
+
   /** Everything the Printing page needs in one call. */
   @Get('printers')
   async overview(@CurrentUser() me: AuthUser) {
     await this.gate(me);
-    const [accounts, printers, connectors] = await Promise.all([
+    const [accounts, printers, removed, connectors] = await Promise.all([
       this.accounts.find({ tenantId: me.tenantId }).sort({ createdAt: 1 }).lean(),
-      this.printers.find({ tenantId: me.tenantId }).sort({ name: 1 }).lean(),
+      this.printers.find({ tenantId: me.tenantId, removedAt: null }).sort({ name: 1 }).lean(),
+      this.printers.find({ tenantId: me.tenantId, removedAt: { $ne: null }, accountRemoved: { $ne: true } }).sort({ removedAt: -1 }).lean(),
       this.connectors.find({ tenantId: me.tenantId }).sort({ createdAt: 1 }).lean(),
     ]);
     return {
@@ -171,6 +187,16 @@ export class PrintersController {
         /** When this printer's live status was last written; null if never. */
         updatedAt: p.status?.updatedAt ?? null,
       })),
+      /** Deleted printers that can be restored. */
+      removed: removed.map((p) => ({
+        id: String(p._id),
+        accountId: p.accountId ? String(p.accountId) : null,
+        name: p.name,
+        brand: p.brand,
+        model: p.model,
+        location: p.location,
+        removedAt: p.removedAt,
+      })),
       connectors: connectors.map((c) => ({
         id: String(c._id),
         name: c.name,
@@ -192,17 +218,48 @@ export class PrintersController {
   async updateAccount(@CurrentUser() me: AuthUser, @Param('id') id: string, @Body() dto: UpdateAccountDto) {
     await this.gate(me, WRITE);
     const a = await this.find(this.accounts, me, id, 'Account');
-    Object.assign(a, dto);
+    if (dto.label !== undefined) a.label = dto.label;
+    if (dto.location !== undefined) a.location = dto.location;
+    let rekey: { from: string; to: string } | null = null;
+    if (dto.identifier !== undefined && dto.identifier !== a.identifier) {
+      // the Bambu sign-in finds its account by this email
+      if (a.linked) throw new BadRequestException('This account is signed in to Bambu, so its email cannot be changed. Sign in with the other email as a new account.');
+      if (ADDRESS_CONNECTIONS.includes(a.connection)) {
+        const from = addressSerial(a.identifier);
+        const to = addressSerial(dto.identifier);
+        if (!to && (from || dto.identifier)) throw new BadRequestException('Type the printer address, e.g. http://192.168.1.40');
+        if (from && from !== to) rekey = { from, to };
+        a.status = 'waiting';
+        a.lastError = '';
+      }
+      a.identifier = dto.identifier;
+    }
+    if (rekey) {
+      // The connector names the printer after its address. Move the same record (name, job history,
+      // plan rows, deleted or not) to the new address instead of letting the next sync add another.
+      const { from, to } = rekey;
+      a.staleSerials = [...a.staleSerials.filter((s) => s !== to && s !== from), from].slice(-20);
+      const taken = await this.printers.exists({ tenantId: me.tenantId, accountId: a._id, serial: to });
+      if (!taken) {
+        await this.printers.updateOne({ tenantId: me.tenantId, accountId: a._id, serial: from }, { $set: { serial: to } });
+      }
+    }
     await a.save();
     return { ok: true };
   }
 
-  /** Removing an account removes the printers that came from it. */
+  /**
+   * Removing an account removes the printers that came from it, for good: they cannot be
+   * restored. Their records are kept (hidden) so past jobs and plan rows keep the name.
+   */
   @Delete('printer-accounts/:id')
   async removeAccount(@CurrentUser() me: AuthUser, @Param('id') id: string) {
     await this.gate(me, WRITE);
     const a = await this.find(this.accounts, me, id, 'Account');
-    await this.printers.deleteMany({ tenantId: me.tenantId, accountId: a._id });
+    await this.printers.updateMany(
+      { tenantId: me.tenantId, accountId: a._id },
+      { $set: { active: false, removedAt: new Date(), accountRemoved: true } },
+    );
     await a.deleteOne();
     return { ok: true };
   }
@@ -215,6 +272,10 @@ export class PrintersController {
     let location = dto.location ?? '';
     if (dto.accountId) {
       const a = await this.find(this.accounts, me, dto.accountId, 'Account');
+      const serial = dto.serial?.trim();
+      if (serial && (await this.printers.exists({ tenantId: me.tenantId, accountId: a._id, serial, removedAt: { $ne: null } }))) {
+        throw new BadRequestException('This printer was deleted. Restore it under Removed printers instead.');
+      }
       brand ||= CONNECTIONS.find((c) => c.key === a.connection)?.brand ?? '';
       location ||= a.location;
     }
@@ -232,8 +293,9 @@ export class PrintersController {
   @Patch('printers/:id')
   async updatePrinter(@CurrentUser() me: AuthUser, @Param('id') id: string, @Body() dto: UpdatePrinterDto) {
     await this.gate(me, WRITE);
-    const p = await this.find(this.printers, me, id, 'Printer');
-    Object.assign(p, dto);
+    const p = await this.findPrinter(me, id);
+    // only the fields that were sent
+    p.set(Object.fromEntries(Object.entries(dto).filter(([, v]) => v !== undefined)));
     await p.save();
     return { ok: true };
   }
@@ -242,7 +304,7 @@ export class PrintersController {
   @Post('printers/:id/state')
   async setState(@CurrentUser() me: AuthUser, @Param('id') id: string, @Body() dto: StateDto) {
     await this.gate(me, OPERATE);
-    const p = await this.find(this.printers, me, id, 'Printer');
+    const p = await this.findPrinter(me, id);
     const account = p.accountId ? await this.accounts.findById(p.accountId).lean() : null;
     if (account && account.connection !== 'manual') {
       throw new BadRequestException('This printer reports its own status');
@@ -258,10 +320,29 @@ export class PrintersController {
     return { ok: true };
   }
 
+  /**
+   * Delete: the printer leaves Printing, the weekly plan, the calendar and Home. The record
+   * stays, so job history keeps its name and neither the connector nor the Bambu sync adds it again.
+   */
   @Delete('printers/:id')
   async removePrinter(@CurrentUser() me: AuthUser, @Param('id') id: string) {
     await this.gate(me, WRITE);
-    await (await this.find(this.printers, me, id, 'Printer')).deleteOne();
+    const p = await this.findPrinter(me, id);
+    p.removedAt = new Date();
+    p.active = false;
+    await p.save();
+    return { ok: true };
+  }
+
+  /** Brings a deleted printer back, in service. */
+  @Post('printers/:id/restore')
+  async restorePrinter(@CurrentUser() me: AuthUser, @Param('id') id: string) {
+    await this.gate(me, WRITE);
+    const p = await this.find(this.printers, me, id, 'Printer');
+    if (!p.removedAt || p.accountRemoved) throw new NotFoundException('Removed printer not found');
+    p.removedAt = null;
+    p.active = true;
+    await p.save();
     return { ok: true };
   }
 
@@ -337,8 +418,15 @@ export class PrintersController {
     account.lastError = dto.error ?? '';
     const brand = CONNECTIONS.find((c) => c.key === account.connection)?.brand ?? '';
 
+    // A connector that has not re-read an edited address yet: take nothing from the old one.
+    const current = dto.printers.filter((p) => !account.staleSerials?.includes(p.serial));
+    if (dto.printers.length && !current.length) {
+      await connector.save();
+      return { ok: true, printers: dto.printers.length, added: 0 };
+    }
+
     let added = 0;
-    for (const p of dto.printers) {
+    for (const p of current) {
       const status = {
         'status.state': p.state ?? 'idle',
         'status.percent': p.percent ?? 0,
@@ -350,7 +438,8 @@ export class PrintersController {
         { tenantId, accountId: account._id, serial: p.serial },
         {
           $set: { ...status, ...(p.model ? { model: p.model } : {}), ...(p.hasAMS !== undefined ? { hasAMS: p.hasAMS } : {}) },
-          // name and location are set once, then stay as the farm renamed them
+          // name and location are set once, then stay as the farm renamed them. A deleted or
+          // out-of-service printer matches here too, so it stays as the farm left it.
           $setOnInsert: { name: p.name, brand, location: account.location, active: true },
         },
         { upsert: true },

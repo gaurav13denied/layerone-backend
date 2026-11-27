@@ -62,6 +62,7 @@ export const AREA_MODULE: Record<string, string> = {
   delivery: 'delivery',
   billing: 'billing',
   reports: 'reports',
+  whatsapp: 'whatsapp',
 };
 
 export const AREA_LABEL: Record<string, string> = {
@@ -74,4 +75,5 @@ export const AREA_LABEL: Record<string, string> = {
   delivery: 'Delivery',
   billing: 'Billing',
   reports: 'Reports',
+  whatsapp: 'WhatsApp',
 };

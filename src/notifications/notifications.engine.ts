@@ -2,6 +2,7 @@ import { Injectable, Logger, type OnModuleDestroy, type OnModuleInit } from '@ne
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import { BillingService } from '../billing/billing.service.js';
+import { FollowUp } from '../crm/client-page.schemas.js';
 import { Supplier, SupplierBill } from '../filament/filament.schemas.js';
 import { FilamentService } from '../filament/filament.service.js';
 import { OrdersCore } from '../orders/orders.core.js';
@@ -59,6 +60,7 @@ export class NotificationsEngine implements OnModuleInit, OnModuleDestroy {
     @InjectModel(Printer.name) printers: Model<Printer>,
     @InjectModel(SupplierBill.name) supplierBills: Model<SupplierBill>,
     @InjectModel(Supplier.name) suppliers: Model<Supplier>,
+    @InjectModel(FollowUp.name) followUps: Model<FollowUp>,
     private readonly settings: SettingsService,
     core: OrdersCore,
     billing: BillingService,
@@ -69,7 +71,7 @@ export class NotificationsEngine implements OnModuleInit, OnModuleDestroy {
     whatsapp: WhatsappService,
     reports: ReportsSummaryService,
   ) {
-    this.src = { core, billing, plan, printing, filament, shop, whatsapp, reports, printers, supplierBills, suppliers };
+    this.src = { core, billing, plan, printing, filament, shop, whatsapp, reports, printers, supplierBills, suppliers, followUps };
   }
 
   async onModuleInit() {
@@ -151,7 +153,7 @@ export class NotificationsEngine implements OnModuleInit, OnModuleDestroy {
 
     const openRows = await this.notifications
       .find({ tenantId, resolvedAt: null })
-      .select('type recordId level area title detail recordType audienceRoles')
+      .select('type recordId level area title detail recordType audienceRoles audienceUserIds')
       .lean();
     const rowByKey = new Map(openRows.map((n) => [key(n.type, n.recordId), n]));
     const stillTrue = new Set<string>();
@@ -174,12 +176,15 @@ export class NotificationsEngine implements OnModuleInit, OnModuleDestroy {
           detail: c.detail,
           recordType: c.recordType,
           audienceRoles: rule.audienceRoles as string[],
+          audienceUserIds: c.audienceUserIds ?? [],
         };
         if (!row) {
           inserts.push({ tenantId, type: rule.type, recordId: c.recordId, ...fields, resolvedAt: null, snoozedUntil: null, dismissedBy: null });
         } else if (
           row.title !== fields.title || (row.detail ?? '') !== fields.detail || row.level !== fields.level || row.area !== fields.area ||
-          row.recordType !== fields.recordType || row.audienceRoles.join() !== fields.audienceRoles.join()
+          row.recordType !== fields.recordType || row.audienceRoles.join() !== fields.audienceRoles.join() ||
+          // rows written before this field existed have none
+          (row.audienceUserIds ?? []).join() !== fields.audienceUserIds.join()
         ) {
           // the wording follows the record (3 days late becomes 4); snooze and dismiss stay
           updates.push(this.notifications.updateOne({ _id: row._id, tenantId, resolvedAt: null }, { $set: fields }));

@@ -33,6 +33,17 @@ export const DELIVERY_STATUSES = [
 ] as const;
 export type DeliveryStatus = (typeof DELIVERY_STATUSES)[number];
 
+/* ---------- the client's PO document. The bytes live in FilesService (ownerType 'order'). ---------- */
+@Schema({ _id: false })
+export class PoFile {
+  @Prop({ type: String, required: true }) id: string;
+  @Prop({ type: String, required: true }) name: string;
+  @Prop({ type: String, required: true }) mimeType: string;
+  @Prop({ type: Number, required: true }) size: number;
+  @Prop({ type: Date, required: true }) uploadedAt: Date;
+}
+export const PoFileSchema = SchemaFactory.createForClass(PoFile);
+
 /* ---------- Order: a client's purchase. No prices: they live in Billing. ---------- */
 @Schema({ timestamps: true })
 export class Order {
@@ -43,6 +54,8 @@ export class Order {
   /** The client's own reference for the order, e.g. "WA 10 Oct". */
   @Prop({ type: String, trim: true, default: '' }) ref: string;
   @Prop({ type: String, trim: true, default: '' }) poNumber: string;
+  /** Optional photo or PDF of the client's PO. Set only by the PO file routes. */
+  @Prop({ type: PoFileSchema, default: null }) poFile?: PoFile | null;
   /** Calendar dates, stored as UTC midnight. */
   @Prop({ type: Date, required: true }) orderDate: Date;
   @Prop({ type: Date, required: true, index: true }) dueDate: Date;

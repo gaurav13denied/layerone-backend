@@ -199,6 +199,11 @@ export class OrdersCore {
     this.plannedProvider = provider ?? (() => false);
   }
 
+  /** True while the order has work on a published weekly plan (false when no plan module registered). */
+  async isPlanned(tenantId: Oid, orderId: Oid) {
+    return !!(await this.plannedProvider(tenantId, orderId));
+  }
+
   /** True while the parcel has a bill that counts (Billing says so; a cancelled bill does not). */
   async parcelBilled(tenantId: Oid, parcel: { _id: Oid; billId: Oid | null }) {
     return (await this.parcelBilling(tenantId, [parcel])).get(String(parcel._id))?.billed ?? false;

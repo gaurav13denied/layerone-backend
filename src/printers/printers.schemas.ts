@@ -12,7 +12,23 @@ export const CONNECTIONS = [
 ] as const;
 export const CONNECTION_KEYS = CONNECTIONS.map((c) => c.key) as string[];
 
-export const PRINTER_STATES = ['printing', 'paused', 'harvest', 'idle', 'failed', 'offline'];
+/** Connector types with exactly one printer per account; the connector uses the address as its serial. */
+export const ADDRESS_CONNECTIONS = ['moonraker', 'prusalink', 'octoprint'];
+
+/** The serial the connector derives from a printer address (connector/src/config.js printerUrl). '' when it is not an address. */
+export function addressSerial(identifier: string): string {
+  let s = identifier.trim();
+  if (!s) return '';
+  if (!/^https?:\/\//i.test(s)) s = `http://${s}`;
+  try {
+    const u = new URL(s);
+    return new URL(`${u.protocol}//${u.host}`.toLowerCase()).host.slice(0, 80);
+  } catch {
+    return '';
+  }
+}
+
+export const PRINTER_STATES =['printing', 'paused', 'harvest', 'idle', 'failed', 'offline'];
 
 /* One login / endpoint that brings in one or more printers. No passwords are
  * stored here: brand credentials stay on the farm's connector PC (spec:
@@ -32,6 +48,8 @@ export class PrinterAccount {
   /** Brand access token, AES-256-GCM encrypted. Never returned by the API. */
   @Prop({ type: String, select: false }) tokenEnc?: string;
   @Prop({ type: Date, default: null }) tokenExpiresAt: Date | null;
+  /** Old connector addresses (as serials). A connector still posting one is ignored, so no duplicate printer appears. */
+  @Prop({ type: [String], default: [] }) staleSerials: string[];
   createdAt: Date;
 }
 export type PrinterAccountDocument = HydratedDocument<PrinterAccount>;
@@ -58,7 +76,13 @@ export class Printer {
   @Prop({ type: String, trim: true, default: '' }) serial: string;
   @Prop({ type: Boolean, default: false }) hasAMS: boolean;
   @Prop({ type: String, trim: true, default: '' }) location: string;
+  /** false = out of service (or deleted). The plan, calendar, Home and job log only look at active printers. */
   @Prop({ type: Boolean, default: true }) active: boolean;
+  /* "Delete" keeps the record: past jobs and plan rows still find its name, and a
+   * sync matches it by account + serial instead of adding it again. Always with active = false. */
+  @Prop({ type: Date, default: null }) removedAt: Date | null;
+  /** Deleted together with its account: it cannot be restored. */
+  @Prop({ type: Boolean, default: false }) accountRemoved: boolean;
   @Prop({ type: SchemaFactory.createForClass(LiveStatus), default: () => ({}) }) status: LiveStatus;
   createdAt: Date;
 }

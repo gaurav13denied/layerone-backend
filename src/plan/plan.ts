@@ -20,6 +20,7 @@ import {
 import { type AuthUser, CurrentUser, Roles } from '../common/auth.guard.js';
 import { Role } from '../common/constants.js';
 import { BAD_REASONS } from '../orders/orders.schemas.js';
+import { IdleService } from './plan.idle.service.js';
 import { PrintingService } from './plan.printing.js';
 import { FAILURE_REASONS, JOB_RESULTS } from './plan.schemas.js';
 import { PlanService } from './plan.service.js';
@@ -85,6 +86,9 @@ class FailureDto {
 class ResultDto {
   @IsIn(['done', 'failed']) result: 'done' | 'failed';
   @IsOptional() @IsInt() @Min(0) @Max(100) stoppedAtPct?: number;
+}
+class IdleQuery {
+  @IsOptional() @IsMongoId() printerId?: string;
 }
 class JobsQuery {
   @IsOptional() @IsIn(JOB_RESULTS as unknown as string[]) result?: string;
@@ -170,7 +174,15 @@ export class PrintingController {
   constructor(
     private readonly printing: PrintingService,
     private readonly plan: PlanService,
+    private readonly idle: IdleService,
   ) {}
+
+  /** The newest observed idle periods (inside working hours), optionally of one printer. */
+  @Get('idle')
+  async idlePeriods(@CurrentUser() me: AuthUser, @Query() q: IdleQuery) {
+    await this.plan.core.gate(me, 'printing');
+    return this.idle.recent(me.tenantId!, q.printerId ? this.plan.oid(q.printerId) : undefined);
+  }
 
   @Get('jobs')
   async jobs(@CurrentUser() me: AuthUser, @Query() q: JobsQuery) {

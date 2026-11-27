@@ -398,6 +398,13 @@ export class PlanService implements OnModuleInit, OnModuleDestroy {
         locationId: r.locationId,
       }));
     // a locked row for work that is gone (order cancelled, all printed) is still kept: a person locked it
+    const locked = basisRows.filter((r) => r.locked).map((r) => this.toGenRow(r));
+    // ...but not one on a deleted or out-of-service printer: the generator plans that work again and says why
+    const active = new Set(genPrinters.map((p) => p.id));
+    const goneIds = [...new Set(locked.map((r) => r.printerId).filter((id) => !active.has(id)))];
+    const gone = goneIds.length
+      ? await this.printers.find({ tenantId, _id: { $in: goneIds.map((id) => this.oid(id)) } }).select('name removedAt').lean()
+      : [];
     const input: GenInput = {
       weekStart: week,
       today: dayOf(now),
@@ -405,7 +412,8 @@ export class PlanService implements OnModuleInit, OnModuleDestroy {
       printers: genPrinters,
       profiles,
       demand: [...orderDemand, ...shelf],
-      locked: basisRows.filter((r) => r.locked).map((r) => this.toGenRow(r)),
+      locked,
+      unavailable: Object.fromEntries(gone.map((p) => [String(p._id), `${p.name}, which ${p.removedAt ? 'has been deleted' : 'is out of service'}`])),
       carried,
     };
     return { input, locations, printers, learned, plans };

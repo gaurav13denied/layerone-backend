@@ -299,6 +299,30 @@ describe('weekly plan, print profiles, job log and harvest', () => {
     expect(allRows(await overview(farm)).some((r) => r.locked)).toBe(false);
   });
 
+  it('a locked row on a deleted or out-of-service printer does not cover its pieces on re-plan', async () => {
+    for (const how of ['deleted', 'out of service'] as const) {
+      const { farm, p1 } = await ready(`Gone ${how}`, 24);
+      const o = await published(farm);
+      const row = allRows(o)[0];
+      expect(row.printerId).toBe(p1);
+      await farm.patch(`/plan/rows/${row.id}`, { locked: true }).expect(200);
+      const p2 = await mkPrinter(farm, 'P1S-2');
+      if (how === 'deleted') await farm.del(`/printers/${p1}`).expect(200);
+      else await farm.patch(`/printers/${p1}`, { active: false }).expect(200);
+
+      const g = await generate(farm);
+      const rows = allRows(await overview(farm));
+      expect(rows.map((r) => [r.printerId, r.pieces, r.locked])).toEqual([[p2, 24, false]]);
+      expect(rows[0].why.join(' ')).toContain(`24 pieces were locked on P1S-1, which ${how === 'deleted' ? 'has been deleted' : 'is out of service'}`);
+      expect(await model('PlanRow').countDocuments({ weekId: oid(g.id), printerId: oid(p1) })).toBe(0);
+
+      // no printer left at all: it is listed as not fitting, with the reason
+      await farm.del(`/printers/${p2}`).expect(200);
+      await generate(farm);
+      expect((await overview(farm)).notFit).toMatchObject([{ qty: 24, code: 'no_printer' }]);
+    }
+  });
+
   it("puts items with no profile on Doesn't fit with \"Add print profile\"", async () => {
     const farm = await t.newFarm('NoProfile');
     const client = await mkClient(farm);
@@ -529,6 +553,40 @@ describe('weekly plan, print profiles, job log and harvest', () => {
     await farm.post(`/printing/jobs/${job.id}/result`, { result: 'failed', stoppedAtPct: 40 }).expect(201);
     expect((await farm.get('/printing/jobs').expect(200)).body[0]).toMatchObject({ result: 'failed', stoppedAtPct: 40 });
     await farm.post(`/printing/jobs/${job.id}/result`, { result: 'done' }).expect(400); // only an unknown end can be set
+  });
+
+  it('a job left printing on a deleted printer ends as unknown instead of staying open for ever', async () => {
+    const { farm, p1, tenant } = await ready('Orphan');
+    const t0 = Date.now() - 600 * MIN;
+    const job = async () => (await farm.get(`/printing/jobs?printerId=${p1}`).expect(200)).body;
+    await farm.post(`/printers/${p1}/state`, { state: 'printing', jobName: 'a.3mf' }).expect(201);
+    await printing.tick(new Date(t0), tenant);
+    await farm.del(`/printers/${p1}`).expect(200);
+
+    // the same wait as a printer gone offline
+    expect(await printing.tick(new Date(t0 + 30 * MIN), tenant)).toMatchObject({ printers: 0, events: 0 });
+    expect(await printing.tick(new Date(t0 + 100 * MIN), tenant)).toMatchObject({ events: 0 });
+    expect((await job())[0].result).toBe('printing');
+    expect(await printing.tick(new Date(t0 + 151 * MIN), tenant)).toMatchObject({ events: 1 });
+    // dated from when the printer was first missed
+    expect((await job())[0]).toMatchObject({ result: 'unknown', minutes: 30, good: null });
+    expect(await printing.tick(new Date(t0 + 200 * MIN), tenant)).toMatchObject({ events: 0 });
+    // and a person can say how it ended
+    await farm.post(`/printing/jobs/${(await job())[0].id}/result`, { result: 'done' }).expect(201);
+
+    // restored and printing again: a new job, not the old one reopened
+    await farm.post(`/printers/${p1}/restore`).expect(201);
+    await farm.post(`/printers/${p1}/state`, { state: 'printing', jobName: 'a.3mf' }).expect(201);
+    expect(await printing.tick(new Date(t0 + 300 * MIN), tenant)).toMatchObject({ events: 1 });
+    expect(await job()).toHaveLength(2);
+
+    // out of service and back within the wait: the same job carries on
+    await farm.patch(`/printers/${p1}`, { active: false }).expect(200);
+    await printing.tick(new Date(t0 + 310 * MIN), tenant);
+    await farm.patch(`/printers/${p1}`, { active: true }).expect(200);
+    expect(await printing.tick(new Date(t0 + 320 * MIN), tenant)).toMatchObject({ events: 0 });
+    await printing.tick(new Date(t0 + 500 * MIN), tenant);
+    expect((await job()).map((j: { result: string }) => j.result)).toEqual(['printing', 'done']);
   });
 
   it('the watcher starts and stops, and does not run by itself under test', () => {

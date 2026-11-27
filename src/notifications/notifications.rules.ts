@@ -14,6 +14,8 @@ export interface Condition {
   recordId: string;
   title: string;
   detail: string;
+  /** People who see this record's notification besides the rule's roles, e.g. the person a task is assigned to. */
+  audienceUserIds?: string[];
 }
 
 /**
@@ -23,7 +25,7 @@ export interface Condition {
  */
 export interface Rule {
   type: string;
-  /** Notification area: orders, crm, shop, plan, printing, filament, delivery, billing, reports. */
+  /** Notification area: orders, crm, shop, plan, printing, filament, delivery, billing, reports, whatsapp. */
   area: string;
   level: Level;
   /** Roles that work in the area (spec "Who can do what": the roles that edit it). The owner sees everything. */
@@ -166,14 +168,101 @@ export const RULES: Rule[] = [
     },
   },
 
+  /* ====================== WhatsApp ====================== */
+  {
+    type: 'whatsapp_unmatched',
+    area: 'whatsapp',
+    level: 'attention',
+    audienceRoles: SELL,
+    modules: ['whatsapp'],
+    href: (id) => q('/app/whatsapp', { tab: 'unmatched', message: id }),
+    async find(ctx) {
+      // the same messages the Unmatched inbox lists as open
+      const [messages, names] = await Promise.all([
+        ctx.src.whatsapp.messages
+          .find({ tenantId: ctx.tenantId, inboxState: { $in: ['open', 'working'] } })
+          .select('clientId fromPhone body inboxDetail')
+          .sort({ receivedAt: -1 })
+          .lean(),
+        ctx.names(),
+      ]);
+      return messages.map((m) => {
+        const who = (m.clientId && names.client.get(String(m.clientId))) || (m.fromPhone ? `+${m.fromPhone}` : 'Sender not known');
+        const text = m.inboxDetail || m.body.replace(/s+/g, ' ').trim();
+        return {
+          recordType: 'whatsappMessage',
+          recordId: String(m._id),
+          title: 'WhatsApp message needs attention',
+          detail: `${who} · ${text.length > 120 ? `${text.slice(0, 117)}...` : text}`,
+        };
+      });
+    },
+  },
+  {
+    type: 'whatsapp_connection_error',
+    area: 'whatsapp',
+    level: 'urgent',
+    audienceRoles: [OWNER],
+    modules: ['whatsapp'],
+    href: (id) => q('/app/whatsapp', { tab: 'connection', number: id }),
+    async find(ctx) {
+      // the farm's own number only: the shared LayerOne number belongs to no farm
+      const broken = await ctx.src.whatsapp.connections
+        .find({ tenantId: ctx.tenantId, kind: 'tenant', status: 'error' })
+        .select('displayPhone lastError')
+        .lean();
+      return broken.map((c) => ({
+        recordType: 'whatsappConnection',
+        recordId: String(c._id),
+        title: 'WhatsApp connection error',
+        detail: [c.displayPhone, c.lastError || 'Check the connection'].filter(Boolean).join(' · '),
+      }));
+    },
+  },
+
   /* ====================== CRM ====================== */
+  {
+    type: 'follow_up_due',
+    area: 'crm',
+    level: 'info',
+    // the roles that edit CRM; the assigned person (not their whole role) is added per task below
+    audienceRoles: SELL,
+    modules: ['crm'],
+    // one per task, "clientId|followUpId": the tap opens the client page
+    href: (id) => `/app/crm/${encodeURIComponent(id.split('|')[0])}`,
+    async find(ctx) {
+      // due today or earlier, on the farm's calendar, and not done
+      const tasks = await ctx.src.followUps
+        .find({ tenantId: ctx.tenantId, doneAt: null, dueDate: { $lte: ctx.today } })
+        .select('clientId title ownerId dueDate')
+        .sort({ dueDate: 1 })
+        .lean();
+      if (!tasks.length) return [];
+      const [people, names] = await Promise.all([
+        ctx.src.core.users.find({ tenantId: ctx.tenantId, _id: { $in: tasks.map((f) => f.ownerId) } }).select('name role active').lean(),
+        ctx.names(),
+      ]);
+      const person = new Map(people.map((u) => [String(u._id), u]));
+      return tasks.map((f) => {
+        const owner = person.get(String(f.ownerId));
+        const late = dayDiff(ctx.today, f.dueDate);
+        return {
+          recordType: 'followup',
+          recordId: `${String(f.clientId)}|${String(f._id)}`,
+          title: `Follow up with ${names.client.get(String(f.clientId)) ?? 'a client'}: ${f.title}`,
+          detail: `${late > 0 ? `${plural(late, 'day')} overdue` : 'Due today'} · ${owner ? `assigned to ${owner.name}` : 'assigned to a former team member'}`,
+          audienceUserIds: owner?.active ? [String(f.ownerId)] : [],
+        };
+      });
+    },
+  },
   {
     type: 'billing_details_missing',
     area: 'crm',
     level: 'attention',
     audienceRoles: [OWNER, Role.Manager, Role.Accountant],
     modules: ['crm'],
-    href: (id) => q('/app/crm', { client: id }),
+    href: (id) => `/app/crm/${encodeURIComponent(id)}`,
     async find(ctx) {
       const { core } = ctx.src;
       const delivered = await core.parcels.distinct('clientId', { tenantId: ctx.tenantId, deliveryStatus: 'delivered' });
@@ -805,9 +894,7 @@ export const RULES: Rule[] = [
  * Catalogue rows with no rule, and why. Nothing is faked for them: they are
  * simply absent until their data exists.
  */
-export const NOT_IMPLEMENTED: { area: string; notification: string; why: string }[] = [
-  { area: 'crm', notification: 'Follow-up due', why: 'There are no follow-up task records: CRM follow-ups are not built.' },
-];
+export const NOT_IMPLEMENTED: { area: string; notification: string; why: string }[] = [];
 
 export const RULE_BY_TYPE = new Map(RULES.map((r) => [r.type, r]));
 

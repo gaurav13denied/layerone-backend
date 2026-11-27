@@ -12,6 +12,7 @@ import {
   Req,
   ServiceUnavailableException,
 } from '@nestjs/common';
+import { SkipThrottle } from '@nestjs/throttler';
 import { Type } from 'class-transformer';
 import {
   ArrayMaxSize,
@@ -156,6 +157,14 @@ export class WhatsappController {
     return this.wa.reject(me, id, dto.reason, dto.note ?? '');
   }
 
+  /** "Send via API": a person's tap. Free text inside the 24-hour window, the approved template outside it. */
+  @Post('messages/:id/send')
+  @HttpCode(200)
+  async send(@CurrentUser() me: AuthUser, @Param('id') id: string) {
+    await this.wa.gate(me);
+    return this.wa.sendViaApi(me, id);
+  }
+
   /** The person's tap after sending a prepared message from their own WhatsApp. */
   @Post('messages/:id/mark-sent')
   async markSent(@CurrentUser() me: AuthUser, @Param('id') id: string) {
@@ -165,13 +174,16 @@ export class WhatsappController {
 }
 
 /**
- * Meta's WhatsApp Cloud API webhook: one endpoint for every farm.
+ * Meta's WhatsApp Cloud API webhook: one endpoint for every farm and for the
+ * shared LayerOne number.
  *
  * Inert until the platform owner sets WHATSAPP_VERIFY_TOKEN and
- * WHATSAPP_APP_SECRET and a farm's number is connected (which nothing in the
- * app can do yet). With either value unset every call is refused.
+ * WHATSAPP_APP_SECRET (the Meta app's secret). Without the secret every POST is
+ * refused: the signature check cannot be switched off.
  */
 @Public()
+// Meta posts for every farm from a few addresses; unsigned calls stop at the signature check.
+@SkipThrottle({ client: true, peer: true })
 @Controller('whatsapp/webhook')
 export class WhatsappWebhookController {
   constructor(private readonly webhook: WhatsappWebhookService) {}
