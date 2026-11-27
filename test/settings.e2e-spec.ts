@@ -288,7 +288,10 @@ describe('settings', () => {
     expect(by.bambu).toMatchObject({ status: 'not_connected', count: 0, href: '/app/printing' });
     expect(by.connector).toMatchObject({ status: 'not_connected', count: 0, lastSeenAt: null, href: '/app/printing' });
     expect(by.whatsapp).toMatchObject({ status: 'not_connected', count: 0, lastSeenAt: null, href: '/app/whatsapp?tab=connection' });
-    for (const key of ['shiprocket', 'amazon', 'flipkart', 'website', 'google_calendar', 'razorpay', 'claude', 'tally']) {
+    // Google Calendar is built, but this server has no Google sign-in set up
+    expect(by.google_calendar).toMatchObject({ status: 'not_available', count: 0 });
+    expect(by.google_calendar.note).toMatch(/not set up/);
+    for (const key of ['shiprocket', 'amazon', 'flipkart', 'website', 'razorpay', 'claude', 'tally']) {
       expect(by[key].status, key).toBe('not_available');
       expect(by[key].note, key).toMatch(/not built yet/);
       expect(by[key].count).toBe(0);

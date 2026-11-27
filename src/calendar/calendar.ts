@@ -13,7 +13,7 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
-import { ArrayMaxSize, ArrayUnique, IsArray, IsInt, IsMongoId, IsOptional, Matches, Max, Min } from 'class-validator';
+import { ArrayMaxSize, ArrayUnique, IsArray, IsInt, IsMongoId, IsOptional, IsString, Matches, Max, MaxLength, Min, MinLength } from 'class-validator';
 import { Model, Types } from 'mongoose';
 import { randomBytes } from 'node:crypto';
 import { type AuthUser, CurrentUser, Public, Roles } from '../common/auth.guard.js';
@@ -40,6 +40,11 @@ class SettingsDto {
   @IsOptional() @Matches(/^([01]\d|2[0-3]):[0-5]\d$/, { message: 'Evening reminder time must be HH:mm, like 20:30' })
   eveningReminderAt?: string;
   @IsOptional() @IsArray() @ArrayMaxSize(100) @ArrayUnique() @IsMongoId({ each: true }) locations?: string[];
+}
+
+class GoogleFinishDto {
+  @IsString() @MinLength(1) @MaxLength(2048) code: string;
+  @IsString() @MinLength(20) @MaxLength(200) state: string;
 }
 
 @Roles(...VIEW)
@@ -79,7 +84,7 @@ export class CalendarController {
       multiLocation: locations.filter((l) => l.active !== false).length > 1,
       /** False until the weekly plan supplies next jobs; the screen then says "next —". */
       nextJobsKnown: this.nextJobs.hasProvider,
-      google: this.google.status(),
+      google: await this.google.status(me.tenantId!),
       feed: await this.feedView(me.tenantId!),
     };
   }
@@ -106,6 +111,34 @@ export class CalendarController {
     await this.calendar.settingsFor(me.tenantId!);
     if (Object.keys(set).length) await this.settings.updateOne({ tenantId: me.tenantId }, { $set: set });
     return this.calendar.settingsView(await this.calendar.settingsFor(me.tenantId!));
+  }
+
+  /* ---------- Google Calendar (direct sync) ---------- */
+
+  /** Sends the owner to Google. The Google account chosen there receives this farm's calendar. */
+  @Post('google/start')
+  async googleStart(@CurrentUser() me: AuthUser) {
+    await this.gate(me, [Role.TenantAdmin]);
+    return this.google.start(me.tenantId!, me.id);
+  }
+
+  @Post('google/finish')
+  async googleFinish(@CurrentUser() me: AuthUser, @Body() dto: GoogleFinishDto) {
+    await this.gate(me, [Role.TenantAdmin]);
+    return this.google.finish(me.tenantId!, me.id, dto.code, dto.state);
+  }
+
+  @Post('google/sync')
+  async googleSync(@CurrentUser() me: AuthUser) {
+    await this.gate(me, EDIT);
+    const result = await this.google.syncFarm(me.tenantId!);
+    return { ...result, google: await this.google.status(me.tenantId!) };
+  }
+
+  @Delete('google')
+  async googleDisconnect(@CurrentUser() me: AuthUser) {
+    await this.gate(me, [Role.TenantAdmin]);
+    return this.google.disconnect(me.tenantId!);
   }
 
   /* ---------- calendar link (iCalendar feed) ---------- */

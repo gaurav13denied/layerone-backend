@@ -61,6 +61,11 @@ services:
       # Render creates these two random secrets itself
       - key: JWT_SECRET
         generateValue: true
+      # Optional: Google Calendar sync (one OAuth "Web application" client for all farms)
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_CLIENT_SECRET
+        sync: false
       - key: TOKEN_ENC_KEY
         generateValue: true
       - key: SUPER_ADMIN_NAME

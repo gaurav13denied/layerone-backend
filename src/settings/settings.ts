@@ -13,6 +13,8 @@ import {
   Post,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
+import { googleConfigured } from '../calendar/calendar.google.api.js';
+import { GoogleCalendarLink } from '../calendar/calendar.google.schemas.js';
 import { Transform } from 'class-transformer';
 import {
   IsBoolean,
@@ -322,6 +324,7 @@ export class SettingsController {
     @InjectModel(Connector.name) private readonly connectors: Model<Connector>,
     @InjectModel(WhatsappConnection.name) private readonly whatsappNumbers: Model<WhatsappConnection>,
     @InjectModel(Tenant.name) private readonly tenants: Model<Tenant>,
+    @InjectModel(GoogleCalendarLink.name) private readonly googleLinks: Model<GoogleCalendarLink>,
   ) {}
 
   /** WhatsApp as the farm's own connection record says. The shared LayerOne number is not the farm's connection. */
@@ -539,6 +542,32 @@ export class SettingsController {
       key, name, usedFor, status: 'not_available', note, count: 0, lastSeenAt: null as Date | null, href: null as string | null,
     });
 
+    const link = await this.googleLinks.findOne({ tenantId: me.tenantId }).select('status lastError lastSyncAt').lean();
+    const googleReady = googleConfigured();
+    const googleOn = googleReady && link?.status === 'connected';
+    const google = {
+      key: 'google_calendar',
+      name: 'Google Calendar',
+      usedFor: 'Plate finishes as calendar events',
+      status: !googleReady
+        ? 'not_available'
+        : link?.status === 'reconnect' || (googleOn && link?.lastError)
+          ? 'attention'
+          : googleOn
+            ? 'connected'
+            : 'not_connected',
+      note: !googleReady
+        ? 'Sign-in with Google is not set up on the LayerOne server yet. You can subscribe to the calendar link under Printer calendar.'
+        : link?.status === 'reconnect'
+          ? 'Google no longer accepts the saved sign-in. Connect again under Printer calendar.'
+          : googleOn
+            ? link?.lastError || 'Connected to this farm\'s Google account'
+            : 'Not connected. The owner can connect it under Printer calendar.',
+      count: googleOn ? 1 : 0,
+      lastSeenAt: googleOn ? (link?.lastSyncAt ?? null) : null,
+      href: '/app/calendar' as string | null,
+    };
+
     return [
       bambu,
       connector,
@@ -547,7 +576,7 @@ export class SettingsController {
       notBuilt('amazon', 'Amazon', 'Online orders', 'Needs Selling Partner API developer registration and approval; not built yet'),
       notBuilt('flipkart', 'Flipkart', 'Online orders', 'Needs Flipkart Seller API access; not built yet'),
       notBuilt('website', 'Shopify / WooCommerce', 'Website orders', 'Needs your store address and an API key or webhook; not built yet'),
-      notBuilt('google_calendar', 'Google Calendar', 'Plate finishes as calendar events', 'Direct sync needs Google sign-in (OAuth) and is not built yet. You can already subscribe to the calendar link under Printer calendar.'),
+      google,
       notBuilt('razorpay', 'Razorpay', 'Paying for your LayerOne subscription', 'Needs a Razorpay subscriptions account on the LayerOne side; not built yet'),
       notBuilt('claude', 'Claude API', 'Reading orders and supplier bills', 'Needs an Anthropic API key on the LayerOne side; not built yet'),
       notBuilt('tally', 'Tally / Excel', 'Accounting export', 'Reports and the price list already download as CSV files that open in Excel. A Tally export is not built yet.'),

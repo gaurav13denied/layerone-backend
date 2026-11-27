@@ -4,6 +4,7 @@ import { PrintersModule } from '../printers/printers.js';
 import { Tenant, TenantSchema } from '../schemas/index.js';
 import { SettingsModule } from '../settings/settings.module.js';
 import { GoogleCalendarSync } from './calendar.google.js';
+import { GoogleCalendarLink, GoogleCalendarLinkSchema } from './calendar.google.schemas.js';
 import { NextJobService } from './calendar.next-job.js';
 import { CalendarSettings, CalendarSettingsSchema } from './calendar.schemas.js';
 import { CalendarService } from './calendar.service.js';
@@ -23,6 +24,7 @@ import { CalendarController } from './calendar.js';
     MongooseModule.forFeature([
       { name: Tenant.name, schema: TenantSchema },
       { name: CalendarSettings.name, schema: CalendarSettingsSchema },
+      { name: GoogleCalendarLink.name, schema: GoogleCalendarLinkSchema },
     ]),
   ],
   controllers: [CalendarController],
