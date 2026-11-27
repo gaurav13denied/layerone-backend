@@ -25,12 +25,17 @@ import {
   refreshAccess,
   revokeToken,
 } from './calendar.google.api.js';
-import { type SyncOp, type SyncRecord, planSync } from './calendar.google.plan.js';
+import { type SyncRecord, planSync } from './calendar.google.plan.js';
 import { GoogleCalendarLink } from './calendar.google.schemas.js';
+import { OrderCalendarService } from './calendar.orders.js';
+import { type OrderRecord, planOrders } from './calendar.orders.plan.js';
 import { CalendarService } from './calendar.service.js';
-import { FARM_TIME_ZONE } from './calendar.time.js';
+import { FARM_TIME_ZONE, dayKey } from './calendar.time.js';
 
 export const GOOGLE_CALENDAR_NAME = 'Printer finishes';
+export const GOOGLE_ORDERS_CALENDAR_NAME = 'Orders received';
+/** How far back orders are put on the calendar, and kept up to date there. */
+export const ORDER_DAYS_BACK = 90;
 export const GOOGLE_NOT_CONNECTED_NOTE =
   'Google Calendar is not connected. Connect it to put every plate finish on a Google calendar, with a reminder.';
 export const GOOGLE_NOT_SET_UP_NOTE =
@@ -58,7 +63,15 @@ export interface SyncResult {
 const nothing = (error = ''): SyncResult => ({ created: 0, updated: 0, deleted: 0, error });
 
 class ReconnectNeeded extends Error {}
-class CalendarGone extends Error {}
+class CalendarGone extends Error {
+  constructor(readonly which: 'printers' | 'orders') {
+    super();
+  }
+}
+
+/** One change to one Google event; `R` is what is remembered about it. */
+type Tracked = { slot: string; googleId: string; signature: string };
+type Change<R extends Tracked> = { type: 'create' | 'update'; record: R; body: object } | { type: 'delete'; record: R };
 
 @Injectable()
 export class GoogleCalendarSync implements OnModuleInit, OnModuleDestroy {
@@ -72,6 +85,7 @@ export class GoogleCalendarSync implements OnModuleInit, OnModuleDestroy {
     @InjectModel(GoogleCalendarLink.name) private readonly links: Model<GoogleCalendarLink>,
     @InjectModel(Tenant.name) private readonly tenants: Model<Tenant>,
     private readonly calendar: CalendarService,
+    private readonly orderCalendar: OrderCalendarService,
   ) {}
 
   onModuleInit() {
@@ -109,6 +123,8 @@ export class GoogleCalendarSync implements OnModuleInit, OnModuleDestroy {
       lastSyncAt: connected ? (link?.lastSyncAt ?? null) : null,
       lastError: connected ? (link?.lastError ?? '') : '',
       eventCount: connected ? (link?.records?.length ?? 0) : 0,
+      ordersCalendarName: GOOGLE_ORDERS_CALENDAR_NAME,
+      orderEventCount: connected ? (link?.orderRecords?.length ?? 0) : 0,
     };
   }
 
@@ -223,7 +239,8 @@ export class GoogleCalendarSync implements OnModuleInit, OnModuleDestroy {
     }
     if (e instanceof CalendarGone) {
       // deleted in Google, or another account was connected: make a fresh one next time
-      await this.links.updateOne({ tenantId }, { $set: { calendarId: '', records: [], lastError: '' } });
+      const reset = e.which === 'orders' ? { ordersCalendarId: '', orderRecords: [] } : { calendarId: '', records: [] };
+      await this.links.updateOne({ tenantId }, { $set: { ...reset, lastError: '' } });
       return nothing('The Google calendar was not found. A new one will be made.');
     }
     const message = e instanceof GoogleError ? e.message : 'The calendar could not be updated';
@@ -289,7 +306,7 @@ export class GoogleCalendarSync implements OnModuleInit, OnModuleDestroy {
     const others = (slot: string) => records.filter((r) => r.slot !== slot);
     const save = () => this.links.updateOne({ tenantId }, { $set: { records } });
     for (const op of plan.ops) {
-      await this.apply(op, token, calendarId, {
+      await this.apply<SyncRecord>(op, token, calendarId, 'printers', {
         remember: async (r) => {
           records = [...others(r.slot), r];
           await save();
@@ -306,15 +323,60 @@ export class GoogleCalendarSync implements OnModuleInit, OnModuleDestroy {
     const live = new Set([...kept.keys(), ...plan.ops.filter((o) => o.type !== 'delete').map((o) => o.record.slot)]);
     // retired slots drop out here; their past events stay on Google
     records = records.filter((r) => live.has(r.slot)).map((r) => kept.get(r.slot) ?? r);
-    await this.links.updateOne({ tenantId }, { $set: { records, lastSyncAt: now, lastError: '' } });
+    await this.links.updateOne({ tenantId }, { $set: { records } });
+    await this.runOrders(tenantId, now, { ...link, refreshTokenEnc: link.refreshTokenEnc }, settings.showOrders, done);
+    await this.links.updateOne({ tenantId }, { $set: { lastSyncAt: now, lastError: '' } });
     return done;
   }
 
-  private async apply(
-    op: SyncOp,
+  /** The "Orders received" calendar: one all-day event per order, only if the farm asked for it. */
+  private async runOrders(
+    tenantId: Types.ObjectId,
+    now: Date,
+    link: { refreshTokenEnc: string; ordersCalendarId?: string; orderRecords?: OrderRecord[] },
+    enabled: boolean,
+    done: SyncResult,
+  ) {
+    let calendarId = link.ordersCalendarId ?? '';
+    let records: OrderRecord[] = calendarId ? (link.orderRecords ?? []) : [];
+    if (!enabled && !records.length) return;
+    const from = dayKey(new Date(now.getTime() - ORDER_DAYS_BACK * 86_400_000));
+    const ops = planOrders({
+      records,
+      entries: enabled ? await this.orderCalendar.list(tenantId, from) : [],
+      enabled,
+      from,
+      newId: newEventId,
+    });
+    if (!ops.length) return;
+    const token = await this.accessToken(tenantId, link.refreshTokenEnc);
+    if (!calendarId) {
+      calendarId = await createCalendar(token, GOOGLE_ORDERS_CALENDAR_NAME, FARM_TIME_ZONE);
+      if (!calendarId) throw new GoogleError('Google did not return the new calendar', 502);
+      await this.links.updateOne({ tenantId }, { $set: { ordersCalendarId: calendarId, orderRecords: [] } });
+    }
+    const save = () => this.links.updateOne({ tenantId }, { $set: { orderRecords: records } });
+    for (const op of ops) {
+      await this.apply<OrderRecord>(op, token, calendarId, 'orders', {
+        remember: async (r) => {
+          records = [...records.filter((x) => x.slot !== r.slot), r];
+          await save();
+        },
+        forget: async (r) => {
+          records = records.filter((x) => x.googleId !== r.googleId);
+          await save();
+        },
+        done,
+      });
+    }
+  }
+
+  private async apply<R extends Tracked>(
+    op: Change<R>,
     token: string,
     calendarId: string,
-    store: { remember: (r: SyncRecord) => Promise<void>; forget: (r: SyncRecord) => Promise<void>; done: SyncResult },
+    which: 'printers' | 'orders',
+    store: { remember: (r: R) => Promise<void>; forget: (r: R) => Promise<void>; done: SyncResult },
   ) {
     if (op.type === 'delete') {
       try {
@@ -343,7 +405,7 @@ export class GoogleCalendarSync implements OnModuleInit, OnModuleDestroy {
     try {
       await insertEvent(token, calendarId, record.googleId, op.body);
     } catch (e) {
-      if (gone(e)) throw new CalendarGone();
+      if (gone(e)) throw new CalendarGone(which);
       throw e;
     }
     store.done.created += 1;

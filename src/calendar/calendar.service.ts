@@ -12,6 +12,7 @@ export interface SettingsView {
   eventMinutes: number;
   eveningReminderAt: string;
   locations: string[];
+  showOrders: boolean;
 }
 
 /** Reads printers, locations and settings for one farm and builds its calendar. Every query is tenant-scoped. */
@@ -42,12 +43,13 @@ export class CalendarService {
     return (await read())!;
   }
 
-  settingsView(doc: { reminderMinutes: number; eventMinutes: number; eveningReminderAt: string; locations?: Types.ObjectId[] }): SettingsView {
+  settingsView(doc: { reminderMinutes: number; eventMinutes: number; eveningReminderAt: string; locations?: Types.ObjectId[]; showOrders?: boolean }): SettingsView {
     return {
       reminderMinutes: doc.reminderMinutes,
       eventMinutes: doc.eventMinutes,
       eveningReminderAt: doc.eveningReminderAt,
       locations: (doc.locations ?? []).map(String),
+      showOrders: !!doc.showOrders,
     };
   }
 

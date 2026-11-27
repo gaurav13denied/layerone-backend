@@ -104,7 +104,7 @@ describe('printer calendar', () => {
     expect(res.body.feed).toEqual({ enabled: false, path: null, createdAt: null });
     expect(res.body.multiLocation).toBe(false);
     expect(res.body.nextJobsKnown).toBe(true); // the weekly plan now supplies next jobs
-    expect(res.body.settings).toEqual({ reminderMinutes: 10, eventMinutes: 15, eveningReminderAt: '20:30', locations: [] });
+    expect(res.body.settings).toEqual({ reminderMinutes: 10, eventMinutes: 15, eveningReminderAt: '20:30', locations: [], showOrders: false });
     // nothing Google-related is stored
     const doc = await model('CalendarSettings').findOne({ tenantId: farm.tenantId }).lean();
     expect(doc).toBeTruthy();
@@ -247,7 +247,7 @@ describe('printer calendar', () => {
     const farm = await t.newFarm('Lazy');
     expect(await model('CalendarSettings').countDocuments({ tenantId: farm.tenantId })).toBe(0);
     const [a, b] = await Promise.all([farm.get('/calendar/settings').expect(200), farm.get('/calendar/settings').expect(200)]);
-    expect(a.body).toEqual({ reminderMinutes: 10, eventMinutes: 15, eveningReminderAt: '20:30', locations: [] });
+    expect(a.body).toEqual({ reminderMinutes: 10, eventMinutes: 15, eveningReminderAt: '20:30', locations: [], showOrders: false });
     expect(b.body).toEqual(a.body);
     expect(await model('CalendarSettings').countDocuments({ tenantId: farm.tenantId })).toBe(1);
   });
@@ -257,10 +257,10 @@ describe('printer calendar', () => {
     const manager = await farm.member('manager');
     const operator = await farm.member('operator');
     const res = await farm.patch('/calendar/settings', { reminderMinutes: 5, eventMinutes: 30, eveningReminderAt: '19:45' }).expect(200);
-    expect(res.body).toEqual({ reminderMinutes: 5, eventMinutes: 30, eveningReminderAt: '19:45', locations: [] });
+    expect(res.body).toEqual({ reminderMinutes: 5, eventMinutes: 30, eveningReminderAt: '19:45', locations: [], showOrders: false });
     // only what was sent changes
     expect((await manager.patch('/calendar/settings', { reminderMinutes: 0 }).expect(200)).body)
-      .toEqual({ reminderMinutes: 0, eventMinutes: 30, eveningReminderAt: '19:45', locations: [] });
+      .toEqual({ reminderMinutes: 0, eventMinutes: 30, eveningReminderAt: '19:45', locations: [], showOrders: false });
     await operator.patch('/calendar/settings', { reminderMinutes: 20 }).expect(403);
     expect((await operator.get('/calendar/settings').expect(200)).body.reminderMinutes).toBe(0);
 
@@ -286,7 +286,7 @@ describe('printer calendar', () => {
       { locations: [theirs] }, // another farm's location
     ];
     for (const body of bad) await farm.patch('/calendar/settings', body).expect(400);
-    expect((await farm.get('/calendar/settings')).body).toEqual({ reminderMinutes: 10, eventMinutes: 15, eveningReminderAt: '20:30', locations: [] });
+    expect((await farm.get('/calendar/settings')).body).toEqual({ reminderMinutes: 10, eventMinutes: 15, eveningReminderAt: '20:30', locations: [], showOrders: false });
     // unknown and tenant fields are dropped, never saved
     const res = await farm.patch('/calendar/settings', { locations: [mine], tenantId: other.tenantId, feedToken: 'x', googleAccount: 'a@b.c' }).expect(200);
     expect(res.body.locations).toEqual([mine]);

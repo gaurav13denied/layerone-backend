@@ -13,7 +13,7 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
-import { ArrayMaxSize, ArrayUnique, IsArray, IsInt, IsMongoId, IsOptional, IsString, Matches, Max, MaxLength, Min, MinLength } from 'class-validator';
+import { ArrayMaxSize, ArrayUnique, IsArray, IsBoolean, IsInt, IsMongoId, IsOptional, IsString, Matches, Max, MaxLength, Min, MinLength } from 'class-validator';
 import { Model, Types } from 'mongoose';
 import { randomBytes } from 'node:crypto';
 import { type AuthUser, CurrentUser, Public, Roles } from '../common/auth.guard.js';
@@ -24,7 +24,8 @@ import { buildIcs } from './calendar.ics.js';
 import { NextJobService } from './calendar.next-job.js';
 import { CalendarSettings } from './calendar.schemas.js';
 import { CalendarService } from './calendar.service.js';
-import { FARM_TIME_ZONE } from './calendar.time.js';
+import { OrderCalendarService } from './calendar.orders.js';
+import { FARM_TIME_ZONE, dayKey } from './calendar.time.js';
 
 /** Spec "Who can do what", Printers & capacity: owner and manager edit, operator views, packer and accountant have no access. */
 const VIEW = [Role.TenantAdmin, Role.Manager, Role.Operator];
@@ -39,6 +40,7 @@ class SettingsDto {
   @IsOptional() @IsInt() @Min(5) @Max(120) eventMinutes?: number;
   @IsOptional() @Matches(/^([01]\d|2[0-3]):[0-5]\d$/, { message: 'Evening reminder time must be HH:mm, like 20:30' })
   eveningReminderAt?: string;
+  @IsOptional() @IsBoolean() showOrders?: boolean;
   @IsOptional() @IsArray() @ArrayMaxSize(100) @ArrayUnique() @IsMongoId({ each: true }) locations?: string[];
 }
 
@@ -56,6 +58,7 @@ export class CalendarController {
     private readonly calendar: CalendarService,
     private readonly google: GoogleCalendarSync,
     private readonly nextJobs: NextJobService,
+    private readonly orderCalendar: OrderCalendarService,
   ) {}
 
   private async gate(me: AuthUser, roles?: Role[]) {
@@ -89,6 +92,25 @@ export class CalendarController {
     };
   }
 
+  /** Orders received in one month, for the calendar screen. Empty unless the farm switched it on. */
+  @Get('orders')
+  async orderMonth(@CurrentUser() me: AuthUser, @Query('month') month?: string) {
+    await this.gate(me);
+    const wanted = month ?? dayKey(new Date()).slice(0, 7);
+    if (typeof wanted !== 'string' || !/^20\d{2}-(0[1-9]|1[0-2])$/.test(wanted)) throw new BadRequestException('Pick a month like 2026-11');
+    const { showOrders } = this.calendar.settingsView(await this.calendar.settingsFor(me.tenantId!));
+    const [y, m] = wanted.split('-').map(Number);
+    const last = new Date(Date.UTC(y, m, 0)).getUTCDate();
+    return {
+      enabled: showOrders,
+      month: wanted,
+      today: dayKey(new Date()),
+      /** Which kinds of order this farm has: 'order' (farm orders), 'shop' (online). */
+      kinds: await this.orderCalendar.kinds(me.tenantId!),
+      entries: showOrders ? await this.orderCalendar.list(me.tenantId!, `${wanted}-01`, `${wanted}-${last}`) : [],
+    };
+  }
+
   @Get('settings')
   async getSettings(@CurrentUser() me: AuthUser) {
     await this.gate(me);
@@ -102,6 +124,7 @@ export class CalendarController {
     if (dto.reminderMinutes !== undefined) set.reminderMinutes = dto.reminderMinutes;
     if (dto.eventMinutes !== undefined) set.eventMinutes = dto.eventMinutes;
     if (dto.eveningReminderAt !== undefined) set.eveningReminderAt = dto.eveningReminderAt;
+    if (dto.showOrders !== undefined) set.showOrders = dto.showOrders;
     if (dto.locations !== undefined) {
       // only this farm's own locations may be chosen
       const mine = new Set((await this.calendar.locationsFor(me.tenantId!)).map((l) => l.id));

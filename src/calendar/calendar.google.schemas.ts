@@ -1,6 +1,7 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { HydratedDocument, Schema as MSchema, Types } from 'mongoose';
 import type { SyncRecord } from './calendar.google.plan.js';
+import type { OrderRecord } from './calendar.orders.plan.js';
 
 /**
  * One per farm: its Google Calendar connection and what has been written
@@ -21,6 +22,9 @@ export class GoogleCalendarLink {
 
   @Prop({ type: String, default: '' }) calendarId: string;
   @Prop({ type: MSchema.Types.Mixed, default: [] }) records: SyncRecord[];
+  /** The second calendar, "Orders received", made only when the farm asks for orders. */
+  @Prop({ type: String, default: '' }) ordersCalendarId: string;
+  @Prop({ type: MSchema.Types.Mixed, default: [] }) orderRecords: OrderRecord[];
   @Prop({ type: Date, default: null }) lastSyncAt: Date | null;
   @Prop({ type: String, default: '' }) lastError: string;
 

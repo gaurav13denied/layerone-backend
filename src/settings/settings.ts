@@ -557,15 +557,15 @@ export class SettingsController {
             ? 'connected'
             : 'not_connected',
       note: !googleReady
-        ? 'Sign-in with Google is not set up on the LayerOne server yet. You can subscribe to the calendar link under Printer calendar.'
+        ? 'Sign-in with Google is not set up on the LayerOne server yet. You can subscribe to the calendar link under Settings → Calendar.'
         : link?.status === 'reconnect'
-          ? 'Google no longer accepts the saved sign-in. Connect again under Printer calendar.'
+          ? 'Google no longer accepts the saved sign-in. Connect again under Settings → Calendar.'
           : googleOn
             ? link?.lastError || 'Connected to this farm\'s Google account'
-            : 'Not connected. The owner can connect it under Printer calendar.',
+            : 'Not connected. The owner can connect it under Settings → Calendar.',
       count: googleOn ? 1 : 0,
       lastSeenAt: googleOn ? (link?.lastSyncAt ?? null) : null,
-      href: '/app/calendar' as string | null,
+      href: '/app/settings?tab=calendar' as string | null,
     };
 
     return [

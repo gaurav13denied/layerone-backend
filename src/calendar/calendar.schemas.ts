@@ -14,6 +14,8 @@ export class CalendarSettings {
   @Prop({ type: Number, default: CALENDAR_DEFAULTS.eventMinutes }) eventMinutes: number;
   /** "HH:mm" in the farm's time zone. */
   @Prop({ type: String, default: CALENDAR_DEFAULTS.eveningReminderAt }) eveningReminderAt: string;
+  /** The farm's choice: put the orders it receives on a calendar too. */
+  @Prop({ type: Boolean, default: false }) showOrders: boolean;
   /** Locations to include; empty means all. */
   @Prop({ type: [{ type: MSchema.Types.ObjectId, ref: 'Location' }], default: [] }) locations: Types.ObjectId[];
   /**

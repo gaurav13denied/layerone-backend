@@ -185,7 +185,7 @@ describe('Google Calendar sync', () => {
       expect(text).not.toMatch(/refresh-alice|access-alice|fake-client-secret|refreshTokenEnc/);
     }
     const conn = (await farm.get('/settings/connections').expect(200)).body.find((c: any) => c.key === 'google_calendar');
-    expect(conn).toMatchObject({ status: 'connected', count: 1, href: '/app/calendar' });
+    expect(conn).toMatchObject({ status: 'connected', count: 1, href: '/app/settings?tab=calendar' });
   });
 
   it('gives every farm its own Google calendar, with only its own printers', async () => {
@@ -357,5 +357,137 @@ describe('Google Calendar sync', () => {
     const res = await sync.syncFarm(tid(farm));
     expect(res.error).toMatch(/could not be reached/i);
     expect(await view(farm)).toMatchObject({ connected: true, needsReconnect: false });
+  });
+
+  describe('orders received', () => {
+    const today = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
+    const month = () => today().slice(0, 7);
+    async function withOrder(f: Farm, clientName = 'Orbit Toys') {
+      const client = (await f.post('/clients', { name: clientName }).expect(201)).body;
+      const item = (await f.post('/items', { name: `Dragon ${clientName}` }).expect(201)).body;
+      const order = (await f.post('/orders', { clientId: client.id, lines: [{ itemId: item.id, qty: 10, packOf: 2 }] }).expect(201)).body;
+      return { client, item, order };
+    }
+    const orderEvents = (account: string) =>
+      [...google.calendars].filter(([, c]) => c.owner === account && c.summary === 'Orders received').flatMap(([id]) => [...google.events.get(id)!.values()]);
+    const screen = async (f: { get: Farm['get'] }, m = month()) => (await f.get(`/calendar/orders?month=${m}`).expect(200)).body;
+    const model = (name: string) => t.app.get(getModelToken(name)) as Model<any>;
+
+    it('is off until the farm switches it on', async () => {
+      const farm = await t.newFarm('OrdOff');
+      await withOrder(farm);
+      await connect(farm, 'omar');
+      expect(await screen(farm)).toMatchObject({ enabled: false, entries: [] });
+      await sync.syncFarm(tid(farm));
+      expect([...google.calendars.values()].map((c) => c.summary)).toEqual(['Printer finishes']);
+    });
+
+    it('shows each order on the day it arrived, on screen and in a separate Google calendar, without prices', async () => {
+      const farm = await t.newFarm('OrdOn');
+      const { order } = await withOrder(farm);
+      await model('Order').updateOne({ _id: order.id }, { $set: { source: 'whatsapp' } });
+      await withOrder(farm, 'Kala Gifts');
+      await farm.patch('/calendar/settings', { showOrders: true }).expect(200);
+      const body = await screen(farm);
+      expect(body.enabled).toBe(true);
+      expect(body.entries.map((e: any) => [e.who, e.day, e.source, e.pieces])).toEqual([
+        ['Kala Gifts', today(), 'manual', 20],
+        ['Orbit Toys', today(), 'whatsapp', 20],
+      ]);
+      expect(JSON.stringify(body)).not.toMatch(/price|amount|rate|gst/i);
+
+      await connect(farm, 'paul');
+      expect([...google.calendars.values()].map((c) => c.summary).sort()).toEqual(['Orders received', 'Printer finishes']);
+      const events = orderEvents('paul');
+      expect(events).toHaveLength(2);
+      expect(events.map((e) => e.start)).toEqual([{ date: today() }, { date: today() }]);
+      expect(events.map((e) => e.summary).sort()[1]).toMatch(/^Orbit Toys · .+ · 20 pcs · WhatsApp$/);
+      expect((await view(farm)).orderEventCount).toBe(2);
+
+      const before = google.calls.length;
+      await sync.syncFarm(tid(farm));
+      expect(google.calls.length).toBe(before);
+    });
+
+    it('marks a cancelled order on its own event, and removes all order events when switched off', async () => {
+      const farm = await t.newFarm('OrdCancel');
+      const { order } = await withOrder(farm);
+      await farm.patch('/calendar/settings', { showOrders: true }).expect(200);
+      await connect(farm, 'quin');
+      const id = orderEvents('quin')[0].id;
+      await farm.post(`/orders/${order.id}/cancel`, { reason: 'Client changed plans' }).expect(201);
+      await sync.syncFarm(tid(farm));
+      expect(orderEvents('quin')).toHaveLength(1);
+      expect(orderEvents('quin')[0]).toMatchObject({ id, summary: expect.stringMatching(/^Cancelled · /) });
+
+      await farm.patch('/calendar/settings', { showOrders: false }).expect(200);
+      await sync.syncFarm(tid(farm));
+      expect(orderEvents('quin')).toEqual([]);
+      await farm.patch('/calendar/settings', { showOrders: true }).expect(200);
+      await sync.syncFarm(tid(farm));
+      expect(orderEvents('quin')).toHaveLength(1);
+    });
+
+    it('makes a new orders calendar if someone deleted it in Google, leaving the printer one alone', async () => {
+      const farm = await t.newFarm('OrdGone');
+      const { order } = await withOrder(farm);
+      await addPrinter(farm, 'OG-1');
+      await farm.patch('/calendar/settings', { showOrders: true }).expect(200);
+      await connect(farm, 'sara');
+      const [ordersId] = [...google.calendars].find(([, c]) => c.summary === 'Orders received')!;
+      google.calendars.delete(ordersId);
+      google.events.delete(ordersId);
+      await farm.post(`/orders/${order.id}/cancel`, { reason: 'Client changed plans' }).expect(201);
+      await sync.syncFarm(tid(farm));
+      await sync.syncFarm(tid(farm));
+      expect(orderEvents('sara')).toHaveLength(1);
+      expect(google.calendars.size).toBe(2);
+    });
+
+    it('includes online orders, and follows the module switches', async () => {
+      const farm = await t.newFarm('OrdShop');
+      const { item } = await withOrder(farm);
+      const channel = await model('SalesChannel').create({ tenantId: tid(farm), kind: 'amazon', accountName: 'Amazon IN' });
+      const listing = await model('Listing').create({ tenantId: tid(farm), channelId: channel._id, sku: 'DR-1', title: 'Dragon pack', itemId: item.id, piecesPerUnit: 3, price: 499 });
+      // 01:00 in India is still the day before in UTC
+      await model('ShopOrder').create({ tenantId: tid(farm), channelId: channel._id, externalId: '408-1', orderedAt: new Date('2026-03-10T01:00:00+05:30'), dispatchBy: new Date('2026-03-12T00:00:00+05:30'), lines: [{ listingId: listing._id, qty: 2, price: 499 }] });
+      await farm.patch('/calendar/settings', { showOrders: true }).expect(200);
+      const march = await screen(farm, '2026-03');
+      expect(march.entries).toHaveLength(1);
+      expect(march.entries[0]).toMatchObject({ day: '2026-03-10', source: 'online', sourceLabel: 'Amazon', pieces: 6, ref: '408-1' });
+      expect(JSON.stringify(march)).not.toContain('499');
+      expect((await screen(farm, '2026-02')).entries).toEqual([]);
+
+      await model('Tenant').updateOne({ _id: tid(farm) }, { $pull: { modules: 'online_orders' } });
+      expect((await screen(farm, '2026-03')).entries).toEqual([]);
+      expect((await screen(farm)).entries).toHaveLength(1);
+      await model('Tenant').updateOne({ _id: tid(farm) }, { $pull: { modules: 'orders' } });
+      expect((await screen(farm)).entries).toEqual([]);
+    });
+
+    it('keeps farms apart and respects roles', async () => {
+      const a = await t.newFarm('OrdA');
+      const b = await t.newFarm('OrdB');
+      await withOrder(a, 'Only A');
+      await withOrder(b, 'Only B');
+      await a.patch('/calendar/settings', { showOrders: true }).expect(200);
+      expect((await screen(a)).entries.map((e: any) => e.who)).toEqual(['Only A']);
+      expect(await screen(b)).toMatchObject({ enabled: false, entries: [] });
+      await b.patch('/calendar/settings', { showOrders: true }).expect(200);
+      await connect(a, 'asha');
+      await connect(b, 'bina');
+      expect(orderEvents('asha').map((e) => e.summary).join()).not.toContain('Only B');
+      expect(orderEvents('bina')).toHaveLength(1);
+
+      const operator = await a.member('operator');
+      const packer = await a.member('packer');
+      expect((await screen(operator)).entries).toHaveLength(1);
+      await operator.patch('/calendar/settings', { showOrders: false }).expect(403);
+      await packer.get('/calendar/orders').expect(403);
+      await a.get('/calendar/orders?month=2026-13').expect(400);
+      await a.get('/calendar/orders?month=junk').expect(400);
+      await a.patch('/calendar/settings', { showOrders: 'yes' }).expect(400);
+      await t.http().get('/api/calendar/orders').expect(401);
+    });
   });
 });
